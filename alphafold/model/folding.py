@@ -117,11 +117,17 @@ class InvariantPointAttention(hk.Module):
     assert num_point_qk > 0
     assert num_point_v > 0
 
+    # four projections of one input: XLA's dot merger joins them into one GEMM by concatenating the four weights (1.7 MB
+    # in f32) on every fold iteration, which costs more than the GEMM; four distinct values keep them four GEMMs that
+    # read their weights in place
+    x_q, x_kv, x_qp, x_kvp = ((inputs_1d,) * 4 if not self.global_config.get('use_pallas', False)
+                              else jax.lax.optimization_barrier((inputs_1d,) * 4))
+
     # Construct scalar queries of shape:
     # [num_query_residues, num_head, num_points]
     q_scalar = common_modules.Linear(
         num_head * num_scalar_qk, name='q_scalar')(
-            inputs_1d)
+            x_q)
     q_scalar = jnp.reshape(
         q_scalar, [num_residues, num_head, num_scalar_qk])
 
@@ -129,7 +135,7 @@ class InvariantPointAttention(hk.Module):
     # [num_target_residues, num_head, num_points]
     kv_scalar = common_modules.Linear(
         num_head * (num_scalar_v + num_scalar_qk), name='kv_scalar')(
-            inputs_1d)
+            x_kv)
     kv_scalar = jnp.reshape(kv_scalar,
                             [num_residues, num_head,
                              num_scalar_v + num_scalar_qk])
@@ -141,7 +147,7 @@ class InvariantPointAttention(hk.Module):
     # First construct query points in local frame.
     q_point_local = common_modules.Linear(
         num_head * 3 * num_point_qk, name='q_point_local')(
-            inputs_1d)
+            x_qp)
     q_point_local = jnp.split(q_point_local, 3, axis=-1)
     # Project query points into global frame.
     q_point_global = affine.apply_to_point(q_point_local, extra_dims=1)
@@ -157,7 +163,7 @@ class InvariantPointAttention(hk.Module):
     # Construct key and value points in local frame.
     kv_point_local = common_modules.Linear(
         num_head * 3 * (num_point_qk + num_point_v), name='kv_point_local')(
-            inputs_1d)
+            x_kvp)
     kv_point_local = jnp.split(kv_point_local, 3, axis=-1)
     # Project key and value points into global frame.
     kv_point_global = affine.apply_to_point(kv_point_local, extra_dims=1)
