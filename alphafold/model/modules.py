@@ -758,7 +758,7 @@ class Attention(hk.Module):
                                    self.config.num_head * key_dim)
 
   def packed(self, act, mask, nonbatched_bias=None, column=False, query_ln=None, bias_w=None, residual=None, fp8=False,
-             keep=None, next_ln=None):
+             keep=None, next_ln=None, kmask=None):
     """Self-attention over the rows of act [X, Y, a], or its columns when column.
 
     One GEMM projects q/k/v/gate, which the kernel reads in place: no transposes.
@@ -827,11 +827,13 @@ class Attention(hk.Module):
       out = out.astype(act.dtype).reshape(X, Y, num_head, value_dim)
     else:
       p = p.reshape(X, Y, -1, num_head, key_dim)
-      if mask.dtype == jnp.bool_:
-        kmask = mask  # ready: the attended axis last (_pair_kmasks)
+      if kmask is not None:
+        pass  # made outside the layer scan (_msa_kmasks): (bool, the attended axis last; key_lead)
+      elif isinstance(mask, tuple) or mask.dtype == jnp.bool_:
+        kmask = mask  # ready: the attended axis last, with key_lead (_pair_kmasks)
       else:
         kmask = utils.mask_to_bias(mask.T if column else mask, act.dtype) > -1e3
-      s = kmask.shape[1]
+      s = (kmask[0] if isinstance(kmask, tuple) else kmask).shape[1]
       # no bias: the Pallas kernels skip it, the sm_70/75 kernels read zeros
       if nonbatched_bias is None and fused_ops._legacy_cc(self.global_config) is not None:
         nonbatched_bias = jnp.zeros((num_head, s, s), act.dtype)
@@ -1113,7 +1115,8 @@ class MSARowAttentionWithPairBias(hk.Module):
                pair_act,
                is_training=False,
                residual=None,
-               next_ln=None):
+               next_ln=None,
+               kmask=None):
     """Builds MSARowAttentionWithPairBias module.
 
     Arguments:
@@ -1172,7 +1175,7 @@ class MSARowAttentionWithPairBias(hk.Module):
 
     if packed:
       return attn_mod.packed(msa_act, msa_mask, nonbatched_bias, query_ln=query_ln, residual=residual,
-                             keep=msa_mask.reshape(-1), next_ln=next_ln)
+                             keep=msa_mask.reshape(-1), next_ln=next_ln, kmask=kmask)
     if attention_fused(self.global_config, c, msa_act):
       # Pallas flash attention doesn't materialize the [N,N] matrix
       # memory-saving subbatch chunking is unneeded
@@ -1207,7 +1210,8 @@ class MSAColumnAttention(hk.Module):
                is_training=False,
                residual=None,
                normed_act=None,
-               next_ln=None):
+               next_ln=None,
+               kmask=None):
     """Builds MSAColumnAttention module.
 
     msa_mask None: the query LayerNorm's (scale, offset), for the row attention before it to emit; normed_act: that
@@ -1232,7 +1236,7 @@ class MSAColumnAttention(hk.Module):
     attn_mod = Attention(c, self.global_config, msa_act.shape[-1], trim=True)
     if normed_act is not None:
       # the LayerNorm the row attention's output projection emitted: the projection is a plain GEMM of it
-      return attn_mod.packed(normed_act, msa_mask, column=True, residual=residual, keep=msa_mask.reshape(-1),
+      return attn_mod.packed(normed_act, msa_mask, column=True, residual=residual, keep=msa_mask.reshape(-1), kmask=kmask,
                              next_ln=next_ln)
     # The packed kernel attends down the columns in place, so it needs no transposed copies.
     packed = attn_mod.packed_kernel(msa_act) is not None
@@ -1246,7 +1250,7 @@ class MSAColumnAttention(hk.Module):
     if packed and attn_mod.ln_projection_kernel(msa_act) is not None:
       # the query LayerNorm runs inside the kernel that projects q/k/v/gate
       ln = _layer_norm_params('query_norm', msa_act.shape[-1])
-      return attn_mod.packed(msa_act, msa_mask, column=True, query_ln=ln, residual=residual, keep=msa_mask.reshape(-1),
+      return attn_mod.packed(msa_act, msa_mask, column=True, query_ln=ln, residual=residual, keep=msa_mask.reshape(-1), kmask=kmask,
                              next_ln=next_ln)
 
     msa_act = common_modules.LayerNorm(
@@ -1254,7 +1258,7 @@ class MSAColumnAttention(hk.Module):
             msa_act)
 
     if packed:
-      return attn_mod.packed(msa_act, msa_mask, column=True, residual=residual, keep=msa_mask.reshape(-1))
+      return attn_mod.packed(msa_act, msa_mask, column=True, residual=residual, keep=msa_mask.reshape(-1), kmask=kmask)
     if attention_fused(self.global_config, c, msa_act):
       msa_act = attn_mod(msa_act, msa_act, bias)
     else:
@@ -1337,9 +1341,21 @@ def _pair_kmasks(mask_2d):
   """TriangleAttention's key masks, both orientations, as Attention.packed takes them ready (bool, the attended axis
   last): every row shares the key mask, one row's broadcast. Built once outside the layer scan, where in each block
   they were a reduction and a broadcast per attention."""
+  from colabfold_kernels.packed_attn import key_lead
   row = jnp.broadcast_to(mask_2d.max(axis=0, keepdims=True), mask_2d.shape) > 0
   col = (jnp.broadcast_to(mask_2d.max(axis=1, keepdims=True), mask_2d.shape) > 0).T
-  return row, col
+  # each with its keys before the first masked one (packed_attention's unmasked prefix), also made here once
+  return (row, key_lead(row)), (col, key_lead(col))
+
+
+def _msa_kmasks(msa_mask):
+  """The MSA attentions' key masks, rows' and columns', as Attention.packed takes them (bool, the attended axis last,
+  with key_lead): built once outside the layer scan, where in each block they were a conversion, a comparison and a
+  reduction per attention."""
+  from colabfold_kernels.packed_attn import key_lead
+  row = msa_mask > 0
+  col = row.T
+  return (row, key_lead(row)), (col, key_lead(col))
 
 
 class TriangleAttention(hk.Module):
@@ -2353,6 +2369,7 @@ class EvoformerIteration(hk.Module):
 
     msa_mask, pair_mask = masks['msa'], masks['pair']
     pair_kmask = masks.get('pair_kmask', (None, None))
+    msa_kmask = masks.get('msa_kmask', (None, None))
 
     dropout_wrapper_fn = functools.partial(
         dropout_wrapper,
@@ -2407,7 +2424,8 @@ class EvoformerIteration(hk.Module):
         msa_mask,
         safe_key=next(sub_keys),
         pair_act=pair_act,
-        **({'next_ln': col_ln} if col_ln is not None else {}))
+        **({'next_ln': col_ln} if col_ln is not None else {}),
+        **({'kmask': msa_kmask[0]} if msa_kmask[0] is not None else {}))
     msa_act, col_normed = msa_act if col_ln is not None else (msa_act, None)
     if gc.get('use_pallas', False):
       # the pair's next writers update it in place (aliased kernels): ordered after the row attention's read of it,
@@ -2420,7 +2438,8 @@ class EvoformerIteration(hk.Module):
         msa_mask,
         safe_key=next(sub_keys),
         **({} if not chain else {'normed_act': col_normed, 'next_ln': trans_ln} if trans_ln is not None
-           else {'normed_act': col_normed}))
+           else {'normed_act': col_normed}),
+        **({'kmask': msa_kmask[1]} if msa_kmask[1] is not None and not self.is_extra_msa else {}))
     msa_act, trans_normed = msa_act if trans_ln is not None else (msa_act, None)
 
     msa_act = dropout_wrapper_fn(
@@ -2593,6 +2612,7 @@ class EmbeddingsAndEvoformer(hk.Module):
       }
       # with the Pallas kernels: triangle attention's key masks once for both stacks, outside their layer scans
       pair_kmask = {'pair_kmask': _pair_kmasks(mask_2d)} if gc.get('use_pallas', False) else {}
+      extra_msa_kmask = {'msa_kmask': _msa_kmasks(extra_msa_mask)} if gc.get('use_pallas', False) else {}
 
       extra_msa_stack_iteration = EvoformerIteration(
           c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack')
@@ -2606,6 +2626,7 @@ class EmbeddingsAndEvoformer(hk.Module):
                 'msa': extra_msa_mask,
                 'pair': mask_2d,
                 **pair_kmask,
+                **extra_msa_kmask,
             },
             is_training=is_training,
             safe_key=safe_subkey)
@@ -2680,6 +2701,9 @@ class EmbeddingsAndEvoformer(hk.Module):
       if pad_res:
         evoformer_input['msa'] = jnp.pad(evoformer_input['msa'], ((0, 0), (0, pad_res), (0, 0)))
         evoformer_masks['msa'] = jnp.pad(evoformer_masks['msa'], ((0, 0), (0, pad_res)))
+
+      if gc.get('use_pallas', False):
+        evoformer_masks['msa_kmask'] = _msa_kmasks(evoformer_masks['msa'])
 
       # Main trunk of the network
       # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 17-18
