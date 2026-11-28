@@ -788,8 +788,19 @@ class Attention(hk.Module):
     if single:
       w, bias_w, fp8 = w[:, 2:], None, False
     p8 = None
+    # the A100's triangle attention (CckTriAttnIn, LocalFold's kernel): the projection writes the bias as CckAttention
+    # reads it, f16 in the log2 domain and already transposed for columns
+    cuda_proj = False
+    if query_ln is not None and bias_w is not None and gate_bias is not None and keep is None and not single:
+      from colabfold_kernels import cuda_attn, cuda_ops
+      cuda_proj = (fused_ops.half_attention(self.global_config) and not self.global_config.get('fp8', False)
+                   and X == Y and key_dim == value_dim
+                   and cuda_ops.tri_attn_in_supported(a, num_head, key_dim, X, act.dtype)
+                   and cuda_ops.tri_attn_in_available() and cuda_attn.available())
     if query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
+    elif cuda_proj:
+      p, nonbatched_bias = cuda_ops.tri_attn_in(act, *query_ln, w, bias_w, eps=1e-5, column=column)
     else:
       # the projection writes the slots the attention kernel reads in e4m3, with their scales
       f8 = fp8 and fused_ops.fp8_attention_slots(self.global_config, act.dtype, key_dim, X if column else Y)
@@ -824,8 +835,13 @@ class Attention(hk.Module):
       # no bias: the Pallas kernels skip it, the sm_70/75 kernels read zeros
       if nonbatched_bias is None and fused_ops._legacy_cc(self.global_config) is not None:
         nonbatched_bias = jnp.zeros((num_head, s, s), act.dtype)
-      out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
-                                    sm_scale=key_dim**(-0.5), column=column)
+      if cuda_proj:
+        out = cuda_attn.attention(p, nonbatched_bias, kmask, gate_bias, sm_scale=key_dim**(-0.5), column=column,
+                                  out_dtype=act.dtype, bias_log2=True,
+                                  trim=self.trim or self.global_config.get('trim_padding', False))
+      else:
+        out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
+                                      sm_scale=key_dim**(-0.5), column=column)
     o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
     o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
                                  dtype=act.dtype, init=o_init)
