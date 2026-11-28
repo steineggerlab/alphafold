@@ -16,6 +16,7 @@
 
 import collections
 import contextlib
+import contextvars
 import functools
 import inspect
 from typing import Any, Callable, Optional, Tuple, Union
@@ -23,6 +24,33 @@ from typing import Any, Callable, Optional, Tuple, Union
 import haiku as hk
 import jax
 import jax.numpy as jnp
+
+# Set inside a layer (next_layer): the parameters read are the next layer's (the last layer's own at the last).
+_NEXT_LAYER = contextvars.ContextVar('next_layer', default=False)
+
+
+@contextlib.contextmanager
+def next_layer():
+  """Inside a stack's layer: parameters read here are the NEXT layer's - for a module that emits what the next layer's
+  first module would make from its output (its LayerNorm). At the last layer they are its own, and what was emitted
+  goes unread."""
+  token = _NEXT_LAYER.set(True)
+  try:
+    yield
+  finally:
+    _NEXT_LAYER.reset(token)
+
+
+@contextlib.contextmanager
+def first_layer(count):
+  """Outside a stack of count layers: parameters read here are its first layer's."""
+  def getter(next_getter, value, context):
+    trailing_dims = len(context.original_shape) + 1
+    assert value.shape[value.ndim - trailing_dims] == count, (value.shape, count)
+    return next_getter(jax.lax.index_in_dim(value, 0, axis=value.ndim - trailing_dims, keepdims=False))
+  with hk.experimental.custom_getter(getter):
+    yield
+
 
 LayerStackCarry = collections.namedtuple('LayerStackCarry', ['x', 'rng'])
 LayerStackScanned = collections.namedtuple('LayerStackScanned',
@@ -136,8 +164,9 @@ class _LayerStack(hk.Module):
               f'{value.shape[value.ndim - trailing_dims]} for a LayerStack of '
               f'size {count}.')
 
+          index = jnp.minimum(scanned.i + 1, count - 1) if _NEXT_LAYER.get() else scanned.i
           sliced_value = jax.lax.dynamic_index_in_dim(
-              value, scanned.i, axis=value.ndim - trailing_dims, keepdims=False)
+              value, index, axis=value.ndim - trailing_dims, keepdims=False)
           return next_getter(sliced_value)
 
         with hk.experimental.custom_getter(getter):
