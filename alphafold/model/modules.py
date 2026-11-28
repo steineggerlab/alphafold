@@ -246,7 +246,9 @@ class AlphaFold_noE(hk.Module):
               'prev_pos':           jnp.zeros([L,37,3])}
     else:
       for k,v in prev.items():
-        if v.dtype == jnp.float16:
+        # the recycled pair goes to prev_pair_norm alone, whose fused LayerNorm reads f16: upcast, it is 4 bytes a
+        # value written and read again every recycle
+        if v.dtype == jnp.float16 and not (k == 'prev_pair' and self.global_config.get('use_pallas', False)):
           prev[k] = v.astype(jnp.float32)
 
     
@@ -503,7 +505,9 @@ class AlphaFold(hk.Module):
               'prev_pos':           jnp.zeros([L,37,3])}
     else:
       for k,v in prev.items():
-        if v.dtype == jnp.float16:
+        # the recycled pair goes to prev_pair_norm alone, whose fused LayerNorm reads f16: upcast, it is 4 bytes a
+        # value written and read again every recycle
+        if v.dtype == jnp.float16 and not (k == 'prev_pair' and self.global_config.get('use_pallas', False)):
           prev[k] = v.astype(jnp.float32)
 
 
