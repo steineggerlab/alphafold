@@ -72,6 +72,23 @@ def _fetch_small(tree):
   return treedef.unflatten(out)
 
 
+def _msas_deep(feat):
+  """Whether the model's graph has a question the features answer: some MSA (the clusters' or the extra one) has more
+  rows than the outer product mean's few-row form takes, and every such MSA has a live row past that many - so the
+  conditional each block asks of the mask (modules.OPM_ROWS_LIVE) is known to say "all rows" throughout."""
+  few, asked = modules.OPM_REASSOCIATE_ROWS, False
+  for name in ('msa_mask', 'extra_msa_mask'):
+    if name not in feat:
+      continue
+    mask = np.asarray(feat[name])                      # [..., rows, residues]
+    if mask.shape[-2] <= few:
+      continue
+    asked = True
+    if not (mask[..., few:, :] > 0).any(axis=(-2, -1)).all():
+      return False
+  return asked
+
+
 class RunModel:
   """Container for JAX model."""
 
@@ -106,6 +123,16 @@ class RunModel:
     jit_kwargs = jit_kwargs or {}
     apply = hk.transform(_forward_fn).apply
     self.apply = jax.jit(lambda params, key, batch: _pack_small(_cast_result(apply(params, key, batch))), **jit_kwargs)
+
+    def rows_live(params, key, batch):
+      token = modules.OPM_ROWS_LIVE.set(True)
+      try:
+        return _pack_small(_cast_result(apply(params, key, batch)))
+      finally:
+        modules.OPM_ROWS_LIVE.reset(token)
+
+    # the same model traced for MSAs known deep (_msas_deep): no conditional on their live rows in each block
+    self._apply_rows_live = None if self.multimer_mode else jax.jit(rows_live, **jit_kwargs)
     self.init = jax.jit(hk.transform(_forward_fn).init, **jit_kwargs)
 
   def init_params(self, feat: features.FeatureDict, random_seed: int = 0):
@@ -216,6 +243,7 @@ class RunModel:
     else:
       prev["prev_pos"] = zeros([L,37,3])
     
+    apply = self._apply_rows_live if self._apply_rows_live is not None and _msas_deep(feat) else self.apply
     # Make sure state and feature are converted on GPU
     feat = jax.device_put(feat)
     prev = jax.device_put(prev)
@@ -232,7 +260,7 @@ class RunModel:
         sub_feat = feat
       else:
         sub_feat = _slice_recycle(feat, r * num_ensemble, num_ensemble)
-      result = self.apply(self.params, sub_key, {**sub_feat, "prev": prev})
+      result = apply(self.params, sub_key, {**sub_feat, "prev": prev})
       return key, result, result.pop("prev")
 
     # with no early stop to wait for, the next recycle is queued before this one's small outputs are fetched, so the

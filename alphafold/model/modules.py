@@ -16,6 +16,7 @@
 
 The structure generation code is in 'folding.py'.
 """
+import contextvars
 import functools
 from alphafold.common import residue_constants, confidence
 from alphafold.model import all_atom
@@ -41,6 +42,11 @@ _TRANSITION_BUDGET_BYTES = 512 * 1024 * 1024
 # Up to this many MSA rows the outer product mean folds its output weights into the right side, then contracts rows and
 # channels in one GEMM: fewer FLOPs below 32 rows (num_outer_channel); on gfx1151 2-5x faster to 16, even at 32.
 OPM_REASSOCIATE_ROWS = 16
+
+# Set while a model is traced for inputs whose every MSA is known to have more live rows than that (RunModel checks
+# the masks on the host): the outer product mean then takes all the rows without asking. Asking is a conditional in
+# each block, which the GPU waits on the host for - 1% of a 261-residue fold with a 512-row MSA.
+OPM_ROWS_LIVE = contextvars.ContextVar('opm_rows_live', default=False)
 
 def _live_length(alive):
   """1 + the last index alive [N] marks, traced."""
@@ -1361,8 +1367,8 @@ def _msa_kmasks(msa_mask):
   from colabfold_kernels.packed_attn import key_lead, key_limits
   row = msa_mask > 0
   col = row.T
-  # the rows' with key_limits too: what the row attention's trim reads
-  return (row, key_lead(row), key_limits(row)), (col, key_lead(col))
+  # with key_limits too: what a trimmed attention reads
+  return (row, key_lead(row), key_limits(row)), (col, key_lead(col), key_limits(col))
 
 
 def _msa_masks(msa_mask, dtype):
@@ -2294,7 +2300,7 @@ class OuterProductMean(hk.Module):
       # an MSA padded to its full depth: its padded rows trail the live ones, so while no more than `few` are live the
       # update on the leading rows is the whole update, in the full depth's order (its padded rows only add zeros)
       rows, few = left_act.shape[0], OPM_REASSOCIATE_ROWS
-      if rows <= few:
+      if rows <= few or OPM_ROWS_LIVE.get():
         return update(left_act, right_act, mask, residual)
       live = _live_length(jnp.any(mask[..., 0] > 0, axis=-1))
       return hk.cond(live <= few, lambda: update(left_act[:few], right_act[:few], mask[:few], residual, False),
