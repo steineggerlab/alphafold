@@ -771,6 +771,11 @@ class Attention(hk.Module):
       gate_bias = hk.get_parameter('gating_b', shape=(num_head, value_dim), dtype=act.dtype,
                                    init=hk.initializers.Constant(1.0))
     w = jnp.stack(w, axis=1)
+    # one position attended (a single-sequence MSA's columns): the softmax over one key is 1, so the output is v, gated;
+    # only the v and gate slots are projected and no attention kernel runs
+    single = (X if column else Y) == 1 and key_dim == value_dim
+    if single:
+      w, bias_w, fp8 = w[:, 2:], None, False
     p8 = None
     if query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
@@ -792,16 +797,23 @@ class Attention(hk.Module):
         nonbatched_bias = b.reshape(-1, X, Y)
         if column:
           nonbatched_bias = jnp.swapaxes(nonbatched_bias, 1, 2)
-    p = p.reshape(X, Y, -1, num_head, key_dim)
-    if column:
-      mask = mask.T
-    s = mask.shape[1]
-    kmask = utils.mask_to_bias(mask, act.dtype) > -1e3
-    # no bias: the Pallas kernels skip it, the sm_70/75 kernels read zeros
-    if nonbatched_bias is None and fused_ops._legacy_cc(self.global_config) is not None:
-      nonbatched_bias = jnp.zeros((num_head, s, s), act.dtype)
-    out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
-                                  sm_scale=key_dim**(-0.5), column=column)
+    if single:
+      p = p.reshape(X * Y, -1, num_head, value_dim)
+      out = p[:, 0].astype(jnp.float32)
+      if gate_bias is not None:
+        out = out * jax.nn.sigmoid(p[:, 1].astype(jnp.float32) + gate_bias.astype(jnp.float32))
+      out = out.astype(act.dtype).reshape(X, Y, num_head, value_dim)
+    else:
+      p = p.reshape(X, Y, -1, num_head, key_dim)
+      if column:
+        mask = mask.T
+      s = mask.shape[1]
+      kmask = utils.mask_to_bias(mask, act.dtype) > -1e3
+      # no bias: the Pallas kernels skip it, the sm_70/75 kernels read zeros
+      if nonbatched_bias is None and fused_ops._legacy_cc(self.global_config) is not None:
+        nonbatched_bias = jnp.zeros((num_head, s, s), act.dtype)
+      out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
+                                    sm_scale=key_dim**(-0.5), column=column)
     o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
     o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
                                  dtype=act.dtype, init=o_init)
