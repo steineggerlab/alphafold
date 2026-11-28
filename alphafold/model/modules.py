@@ -1943,6 +1943,13 @@ class TriangleMultiplication(hk.Module):
       proj_mask = _region_keep(mask, align).reshape(mask.shape)
     else:
       proj_mask = mask
+    if fp8 is None and live_con is None:
+      from colabfold_kernels import cuda_ops
+      if (fused_ops.half_attention(gc) and cuda_ops.trimul_supported(cz, ci, n1, act.dtype) and n0 == n1
+          and cuda_ops.trimul_available()):
+        # the A100 (CckTriMulIn/Out, LocalFold's kernels): the output gate made beside the operands, so the epilogue
+        # reads it rather than recomputing LN(x) and the gating linear
+        return self._cuda_triangle_multiplication(act, mask, in_ln, p_w, p_b, g_w, g_b, residual)
     if fp8 is not None:
       # e4m3 operands contracted along their last axis, cuBLASLt's FP8 form: incoming edges read the pair transposed
       proj, contract = fp8
@@ -1968,6 +1975,23 @@ class TriangleMultiplication(hk.Module):
     out = epilogue(tri.reshape(ci, -1), act.reshape(-1, cz), *in_ln, *ln, *out_p, *gate_p, mask.reshape(-1),
                    add_input=residual is act).reshape(n0, n1, cz)
     return out if residual is None or residual is act else residual + out
+
+  @hk.transparent
+  def _cuda_triangle_multiplication(self, act, mask, in_ln, p_w, p_b, g_w, g_b, residual):
+    from colabfold_kernels import cuda_ops
+    c = self.config
+    gc = self.global_config
+    ci, cz = c.num_intermediate_channel, act.shape[-1]
+    gl_w, gl_b = _linear_params('gating_linear', cz, cz, act.dtype, utils.final_init(gc), bias_init=1.)
+    left_p, right_p, t2 = cuda_ops.trimul_in(act, *in_ln, p_w, p_b, g_w, g_b, gl_w, gl_b, mask, eps=1e-5)
+    lhs, rhs = c.equation.split('->')[0].split(',')
+    move = lambda t: t[-1] + t[:-1]          # 'ikc' -> 'cik'
+    tri = utils.wide_einsum(f'{move(lhs)},{move(rhs)}->cij', left_p, right_p)
+    ln = _layer_norm_params('center_norm', ci)
+    out_w, out_b = _linear_params('output_projection', ci, cz, act.dtype, utils.final_init(gc))
+    add = residual is act
+    out = cuda_ops.trimul_out(tri, t2, act, *ln, out_w, out_b, eps=1e-5, add_input=add)
+    return out if residual is None or add else residual + out
 
 
 class DistogramHead(hk.Module):
