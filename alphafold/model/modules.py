@@ -1116,7 +1116,8 @@ class MSARowAttentionWithPairBias(hk.Module):
                is_training=False,
                residual=None,
                next_ln=None,
-               kmask=None):
+               kmask=None,
+               keep=None):
     """Builds MSARowAttentionWithPairBias module.
 
     Arguments:
@@ -1161,8 +1162,13 @@ class MSARowAttentionWithPairBias(hk.Module):
       # the pair LayerNorm and the bias projection in one pass, the normed pair is never written; with the trimmed
       # attention only the live residues' block of it
       ln = _layer_norm_params('feat_2d_norm', cz)
-      live = _inside(jnp.any(msa_mask > 0, axis=0))
-      keep = [jnp.where(live[:, None] & live[None, :], 1, -1).astype(pair_act.dtype).reshape(-1)] if packed else []
+      if not packed:
+        keep = []
+      elif keep is not None:
+        keep = [keep]  # made outside the layer scan (_msa_masks)
+      else:
+        live = _inside(jnp.any(msa_mask > 0, axis=0))
+        keep = [jnp.where(live[:, None] & live[None, :], 1, -1).astype(pair_act.dtype).reshape(-1)]
       nonbatched_bias = feat_2d(pair_act.reshape(-1, cz), *ln, None, weights, *keep)[1].reshape(-1, n, n)
     else:
       pair_act = common_modules.LayerNorm(
@@ -1352,10 +1358,22 @@ def _msa_kmasks(msa_mask):
   """The MSA attentions' key masks, rows' and columns', as Attention.packed takes them (bool, the attended axis last,
   with key_lead): built once outside the layer scan, where in each block they were a conversion, a comparison and a
   reduction per attention."""
-  from colabfold_kernels.packed_attn import key_lead
+  from colabfold_kernels.packed_attn import key_lead, key_limits
   row = msa_mask > 0
   col = row.T
-  return (row, key_lead(row)), (col, key_lead(col))
+  # the rows' with key_limits too: what the row attention's trim reads
+  return (row, key_lead(row), key_limits(row)), (col, key_lead(col))
+
+
+def _msa_masks(msa_mask, dtype):
+  """What an Evoformer block derives from the MSA mask alone, made once outside the layer scan (each was a kernel or
+  two a block): the attentions' key masks (_msa_kmasks), the pair-bias projection's keep for the trimmed row attention
+  (below zero outside the live residues' block), and the outer product mean's mask norm."""
+  live = _inside(jnp.any(msa_mask > 0, axis=0))
+  m = msa_mask[..., None]
+  return {'msa_kmask': _msa_kmasks(msa_mask),
+          'msa_keep': jnp.where(live[:, None] & live[None, :], 1, -1).astype(dtype).reshape(-1),
+          'opm_norm': utils.wide_einsum('abc,adc->bdc', m, m)}
 
 
 class TriangleAttention(hk.Module):
@@ -2113,13 +2131,19 @@ class OuterProductMean(hk.Module):
                global_config,
                num_output_channel,
                name='outer_product_mean',
-               pair_mask=None):
+               pair_mask=None,
+               norm=None):
     super().__init__(name=name)
     self.global_config = global_config
     self.config = config
     self.num_output_channel = num_output_channel
     # a bucketed length's padded pairs: the fused update leaves the residual there
     self.pair_mask = pair_mask if global_config.get('length_buckets', False) else None
+    # the mask norm [N_res, N_res, 1], made outside the layer scan (_msa_masks); None: made here, each block
+    self.norm = norm
+
+  def _mask_norm(self, mask):
+    return utils.wide_einsum('abc,adc->bdc', mask, mask) if self.norm is None else self.norm
 
   def __call__(self, act, mask, is_training=True, residual=None):
     """Builds OuterProductMean module.
@@ -2229,7 +2253,7 @@ class OuterProductMean(hk.Module):
         fused = fused_ops.opm_update(gc, _ref.dtype, lhs.shape[1], self.num_output_channel)
         if fused is not None:
           # the GEMM, bias, mask norm and residual in one pass: the [b, d*f] product is never written
-          norm = utils.wide_einsum('abc,adc->bdc', mask, mask)[..., 0]
+          norm = self._mask_norm(mask)[..., 0]
           res = [] if residual is None else [residual] + ([] if self.pair_mask is None else [self.pair_mask])
           return fused(lhs, t.reshape(t.shape[0], d, -1), output_b, norm, *res)
         # one GEMM over every row: its intermediate is only the output, so chunks would just shrink the tiles
@@ -2257,7 +2281,7 @@ class OuterProductMean(hk.Module):
               output_subbatch_dim=0)
 
       epsilon = 1e-3
-      norm = utils.wide_einsum('abc,adc->bdc', mask, mask)
+      norm = self._mask_norm(mask)
       act /= epsilon + norm
       act = act.astype(_ref.dtype)
 
@@ -2385,7 +2409,8 @@ class EvoformerIteration(hk.Module):
         global_config=self.global_config,
         num_output_channel=int(pair_act.shape[-1]),
         name='outer_product_mean',
-        pair_mask=pair_mask)
+        pair_mask=pair_mask,
+        norm=masks.get('opm_norm'))
     if c.outer_product_mean.first:
       pair_act = dropout_wrapper_fn(
           outer_module,
@@ -2426,7 +2451,8 @@ class EvoformerIteration(hk.Module):
         safe_key=next(sub_keys),
         pair_act=pair_act,
         **({'next_ln': col_ln} if col_ln is not None else {}),
-        **({'kmask': msa_kmask[0]} if msa_kmask[0] is not None else {}))
+        **({'kmask': msa_kmask[0]} if msa_kmask[0] is not None else {}),
+        **({'keep': masks['msa_keep']} if 'msa_keep' in masks else {}))
     msa_act, col_normed = msa_act if col_ln is not None else (msa_act, None)
     if gc.get('use_pallas', False):
       # the pair's next writers update it in place (aliased kernels): ordered after the row attention's read of it,
@@ -2613,7 +2639,7 @@ class EmbeddingsAndEvoformer(hk.Module):
       }
       # with the Pallas kernels: triangle attention's key masks once for both stacks, outside their layer scans
       pair_kmask = {'pair_kmask': _pair_kmasks(mask_2d)} if gc.get('use_pallas', False) else {}
-      extra_msa_kmask = {'msa_kmask': _msa_kmasks(extra_msa_mask)} if gc.get('use_pallas', False) else {}
+      extra_msa_kmask = _msa_masks(extra_msa_mask, pair_activations.dtype) if gc.get('use_pallas', False) else {}
 
       extra_msa_stack_iteration = EvoformerIteration(
           c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack')
@@ -2704,7 +2730,7 @@ class EmbeddingsAndEvoformer(hk.Module):
         evoformer_masks['msa'] = jnp.pad(evoformer_masks['msa'], ((0, 0), (0, pad_res)))
 
       if gc.get('use_pallas', False):
-        evoformer_masks['msa_kmask'] = _msa_kmasks(evoformer_masks['msa'])
+        evoformer_masks.update(_msa_masks(evoformer_masks['msa'], evoformer_input['pair'].dtype))
 
       # Main trunk of the network
       # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 17-18
