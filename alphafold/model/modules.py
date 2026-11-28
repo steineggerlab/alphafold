@@ -809,10 +809,11 @@ class Attention(hk.Module):
       out = out.astype(act.dtype).reshape(X, Y, num_head, value_dim)
     else:
       p = p.reshape(X, Y, -1, num_head, key_dim)
-      if column:
-        mask = mask.T
-      s = mask.shape[1]
-      kmask = utils.mask_to_bias(mask, act.dtype) > -1e3
+      if mask.dtype == jnp.bool_:
+        kmask = mask  # ready: the attended axis last (_pair_kmasks)
+      else:
+        kmask = utils.mask_to_bias(mask.T if column else mask, act.dtype) > -1e3
+      s = kmask.shape[1]
       # no bias: the Pallas kernels skip it, the sm_70/75 kernels read zeros
       if nonbatched_bias is None and fused_ops._legacy_cc(self.global_config) is not None:
         nonbatched_bias = jnp.zeros((num_head, s, s), act.dtype)
@@ -1287,6 +1288,15 @@ class MSAColumnGlobalAttention(hk.Module):
     return msa_act
 
 
+def _pair_kmasks(mask_2d):
+  """TriangleAttention's key masks, both orientations, as Attention.packed takes them ready (bool, the attended axis
+  last): every row shares the key mask, one row's broadcast. Built once outside the layer scan, where in each block
+  they were a reduction and a broadcast per attention."""
+  row = jnp.broadcast_to(mask_2d.max(axis=0, keepdims=True), mask_2d.shape) > 0
+  col = (jnp.broadcast_to(mask_2d.max(axis=1, keepdims=True), mask_2d.shape) > 0).T
+  return row, col
+
+
 class TriangleAttention(hk.Module):
   """Triangle Attention.
 
@@ -1296,10 +1306,12 @@ class TriangleAttention(hk.Module):
 
   takes_residual = True
 
-  def __init__(self, config, global_config, name='triangle_attention'):
+  def __init__(self, config, global_config, name='triangle_attention', kmask=None):
     super().__init__(name=name)
     self.config = config
     self.global_config = global_config
+    # kmask: this orientation's key mask from _pair_kmasks, built outside the layer scan
+    self.kmask = kmask
 
   def __call__(self, pair_act, pair_mask, is_training=False, residual=None):
     """Builds TriangleAttention module.
@@ -1343,8 +1355,8 @@ class TriangleAttention(hk.Module):
       # the query LayerNorm runs inside the kernel that projects q/k/v/gate and the bias
       ln = _layer_norm_params('query_norm', pair_act.shape[-1])
       # without trim every row shares the key mask: one row's mask broadcast; trim reads the padded rows as empty
-      km = pair_mask if attn_mod.trim else jnp.broadcast_to(pair_mask.max(axis=1 if column else 0, keepdims=True),
-                                                            pair_mask.shape)
+      km = (pair_mask if attn_mod.trim else self.kmask if self.kmask is not None
+            else jnp.broadcast_to(pair_mask.max(axis=1 if column else 0, keepdims=True), pair_mask.shape))
       # keep, like trim, only for a bucketed length: a few padded rows skip no block, and the branch costs every one
       return attn_mod.packed(pair_act, km, column=column, query_ln=ln, bias_w=weights, residual=residual,
                              fp8=True, keep=pair_mask.reshape(-1) if attn_mod.trim else None)
@@ -2271,6 +2283,7 @@ class EvoformerIteration(hk.Module):
       safe_key = prng.SafeKey(hk.next_rng_key())
 
     msa_mask, pair_mask = masks['msa'], masks['pair']
+    pair_kmask = masks.get('pair_kmask', (None, None))
 
     dropout_wrapper_fn = functools.partial(
         dropout_wrapper,
@@ -2348,13 +2361,13 @@ class EvoformerIteration(hk.Module):
 
     pair_act = dropout_wrapper_fn(
         TriangleAttention(c.triangle_attention_starting_node, gc,
-                          name='triangle_attention_starting_node'),
+                          name='triangle_attention_starting_node', kmask=pair_kmask[0]),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
     pair_act = dropout_wrapper_fn(
         TriangleAttention(c.triangle_attention_ending_node, gc,
-                          name='triangle_attention_ending_node'),
+                          name='triangle_attention_ending_node', kmask=pair_kmask[1]),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
@@ -2486,6 +2499,8 @@ class EmbeddingsAndEvoformer(hk.Module):
           'msa': extra_msa_activations,
           'pair': pair_activations,
       }
+      # with the Pallas kernels: triangle attention's key masks once for both stacks, outside their layer scans
+      pair_kmask = {'pair_kmask': _pair_kmasks(mask_2d)} if gc.get('use_pallas', False) else {}
 
       extra_msa_stack_iteration = EvoformerIteration(
           c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack')
@@ -2497,7 +2512,8 @@ class EmbeddingsAndEvoformer(hk.Module):
             activations=act,
             masks={
                 'msa': extra_msa_mask,
-                'pair': mask_2d
+                'pair': mask_2d,
+                **pair_kmask,
             },
             is_training=is_training,
             safe_key=safe_subkey)
@@ -2520,7 +2536,7 @@ class EmbeddingsAndEvoformer(hk.Module):
       }
 
       evoformer_masks = {'msa': batch['msa_mask'].astype(dtype),
-                         'pair': mask_2d}
+                         'pair': mask_2d, **pair_kmask}
 
       # Append num_templ rows to msa_activations with template embeddings.
       # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 7-8
