@@ -839,7 +839,16 @@ class Attention(hk.Module):
                  and not cuda_proj and not fp8_on and X == Y and key_dim == value_dim and (tslab is not None or not column)
                  and self.ln_projection_kernel(act) is not None and self.packed_kernel(act) is not None
                  and fused_ops.seq_minor_layout(self.global_config, act.dtype, Y))
-    if query_ln is None:
+    # a single position of a few rows (a single sequence's MSA columns): the value projection and its gate in one
+    # kernel over the weights' columns (colabfold_kernels' small.ln_linear), where a GEMM and a gating pass ran
+    gated = (single and query_ln is None and gate_bias is not None and slot_w is not None
+             and fused_ops.gated_values(self.global_config, act.dtype, X * Y, a, num_head * value_dim))
+    if gated:
+      flat = lambda t: layered.map(lambda u: u.reshape(u.shape[:-2] + (-1,)), t)
+      p = None
+      out = gated(act.reshape(-1, a), None, None, flat(slot_w[0]), None, flat(slot_w[1]), flat(gate_bias),
+                  out_dtype=act.dtype).reshape(X, Y, num_head, value_dim)
+    elif query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
     elif cuda_proj:
       p, nonbatched_bias = cuda_ops.tri_attn_in(act, *query_ln, w, bias_w, eps=1e-5, column=column)
@@ -873,7 +882,9 @@ class Attention(hk.Module):
         nonbatched_bias = b.reshape(-1, X, Y)
         if column and tslab is None:  # (transposed, the bias is the column's already)
           nonbatched_bias = jnp.swapaxes(nonbatched_bias, 1, 2)
-    if single:
+    if gated:
+      pass
+    elif single:
       p = p.reshape(X * Y, -1, num_head, value_dim)
       out = p[:, 0].astype(jnp.float32)
       if gate_bias is not None:
