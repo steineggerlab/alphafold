@@ -2077,8 +2077,11 @@ class TriangleMultiplication(hk.Module):
     out_p = _linear_params('output_projection', ci, cz, act.dtype, utils.final_init(gc))
     gate_p = _linear_params('gating_linear', cz, cz, act.dtype, utils.final_init(gc), bias_init=1.)
     epilogue = fused_ops.trimul_epilogue_ln(gc, act.dtype, tanh_gate=True)
-    # keep: the padded length's rows skip the epilogue
-    out = epilogue(tri.reshape(ci, -1), act.reshape(-1, cz), *in_ln, *ln, *out_p, *gate_p, mask.reshape(-1),
+    # keep: a bucketed length's padded rows skip the epilogue, and a contraction over the live length leaves theirs
+    # unwritten. Without buckets a few padded rows skip no block and the branch costs every one (the A100: 7-12% of the
+    # kernel); their operands are masked, so they come out as stock AlphaFold computes them
+    keep = mask.reshape(-1) if live_con is not None or gc.get('length_buckets', False) else None
+    out = epilogue(tri.reshape(ci, -1), act.reshape(-1, cz), *in_ln, *ln, *out_p, *gate_p, keep,
                    add_input=residual is act).reshape(n0, n1, cz)
     return out if residual is None or residual is act else residual + out
 
