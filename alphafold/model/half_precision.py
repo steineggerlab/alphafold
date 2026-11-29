@@ -1,5 +1,6 @@
 """float16 helpers: sentinels that fit in fp16, and fp32 accumulation."""
 import contextlib
+import contextvars
 
 import haiku as hk
 import jax.numpy as jnp
@@ -55,12 +56,39 @@ def half_creator(next_creator, shape, dtype, init, context):
   return next_creator(shape, dtype, init)
 
 
+# id(a float32 parameter) -> (it, its half copy made before the call): model.RunModel's, so a recycle does not cast the
+# trunk's weights again
+_PRECAST = contextvars.ContextVar('half_precast', default=None)
+
+
+@contextlib.contextmanager
+def precast(params, half_params):
+  """Inside: half_getter hands out half_params' leaf where it would cast params' (two trees of one structure; a None
+  leaf in half_params has no copy)."""
+  table = {}
+  if half_params is not None:
+    for module, group in params.items():
+      for name, value in group.items():
+        half = half_params.get(module, {}).get(name)
+        if half is not None:
+          table[id(value)] = (value, half)
+  token = _PRECAST.set(table)
+  try:
+    yield
+  finally:
+    _PRECAST.reset(token)
+
+
 def half_getter(next_getter, value, context):
   """Casts float32 params down to whichever half dtype was requested."""
   if context.original_dtype in _HALF_DTYPES:
     assert value.dtype == jnp.float32
-    # (a stack's whole parameter read in a layer: cast once, outside the layers' loop)
-    value = _outside(lambda v: v.astype(context.original_dtype), value)
+    hit = (_PRECAST.get() or {}).get(id(value))
+    if hit is not None and hit[0] is value and hit[1].dtype == context.original_dtype:
+      value = hit[1]
+    else:
+      # (a stack's whole parameter read in a layer: cast once, outside the layers' loop)
+      value = _outside(lambda v: v.astype(context.original_dtype), value)
   return next_getter(value)
 
 
