@@ -814,12 +814,22 @@ class Attention(hk.Module):
     # the A100's triangle attention (CckTriAttnIn, LocalFold's kernel): the projection writes the bias as CckAttention
     # reads it, f16 in the log2 domain and already transposed for columns
     cuda_proj = False
+    fp8_on = fp8 and self.global_config.get('fp8', False)
     if query_ln is not None and bias_w is not None and gate_bias is not None and keep is None and not single:
       from colabfold_kernels import cuda_attn, cuda_ops
       cuda_proj = (fused_ops.half_attention(self.global_config) and not self.global_config.get('fp8', False)
                    and X == Y and key_dim == value_dim
                    and cuda_ops.tri_attn_in_supported(a, num_head, key_dim, X, act.dtype)
                    and cuda_ops.tri_attn_in_available() and cuda_attn.available())
+    # column attention over a square pair as row attention over a projection written transposed (the keys contiguous;
+    # colabfold_kernels' transposed_slab): the projection reads the pair's transpose, the output projection updates it
+    tslab = None
+    if (column and X == Y and query_ln is not None and bias_w is not None and gate_bias is not None and keep is None
+        and not single and not cuda_proj and residual is not None and next_ln is None and not fp8_on
+        and self.ln_projection_kernel(act) is not None
+        and fused_ops.output_projection(self.global_config, act.dtype, num_head * value_dim, self.output_dim) is not None):
+      tslab = fused_ops.transposed_columns(self.global_config, act.dtype, X)
+    row0 = jnp.zeros((1,), jnp.int32)
     if query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
     elif cuda_proj:
@@ -834,13 +844,15 @@ class Attention(hk.Module):
         w = jnp.concatenate([rot, w[:, 2:]], axis=1)
       out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln,
                                            jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim), bias_w,
-                                           *([] if keep is None else [_region_keep(mask) if self.trim else keep]),
-                                           f8_slots=f8_slots, f8_scales=f8_scales)
+                                           *([None, row0] if tslab is not None else [] if keep is None
+                                             else [_region_keep(mask) if self.trim else keep]),
+                                           f8_slots=f8_slots, f8_scales=f8_scales,
+                                           **({} if tslab is None else {'slab': tslab}))
       p, b = out[:2]
       p8 = out[2].reshape(X, Y, 2, num_head, key_dim) if f8 else None
       if bias_w is not None:
         nonbatched_bias = b.reshape(-1, X, Y)
-        if column:
+        if column and tslab is None:  # (transposed, the bias is the column's already)
           nonbatched_bias = jnp.swapaxes(nonbatched_bias, 1, 2)
     if single:
       p = p.reshape(X * Y, -1, num_head, value_dim)
@@ -866,7 +878,7 @@ class Attention(hk.Module):
                                   trim=self.trim or self.global_config.get('trim_padding', False))
       else:
         out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
-                                      sm_scale=key_dim**(-0.5), column=column)
+                                      sm_scale=key_dim**(-0.5), column=column and tslab is None)
     o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
     o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
                                  dtype=act.dtype, init=o_init)
@@ -883,6 +895,9 @@ class Attention(hk.Module):
         return m_out.reshape(X, Y, self.output_dim), y.reshape(X, Y, self.output_dim)
     wrap = (lambda r: (r, None)) if next_ln is not None else (lambda r: r)
     proj = fused_ops.output_projection(self.global_config, act.dtype, num_head * value_dim, self.output_dim)
+    if tslab is not None:
+      return wrap(proj(out, o_weights, o_bias, residual.reshape(X * Y, -1), None, row0,
+                       slab=tslab).reshape(X, Y, self.output_dim))
     if proj is not None:
       res = [] if residual is None else [residual.reshape(X * Y, -1)]
       if keep is not None:
