@@ -850,7 +850,8 @@ class Attention(hk.Module):
         rot = jnp.einsum('asht,tu->ashu', w[:, :2].astype(jnp.float32), _hadamard(key_dim)).astype(w.dtype)
         w = jnp.concatenate([rot, w[:, 2:]], axis=1)
       stride = (bias_w is not None and not f8 and not single and not (column and tslab is None)
-                and fused_ops.attention_bias_stride(self.global_config, act.dtype, Y, X, key_dim, seq_minor))
+                and fused_ops.attention_bias_stride(self.global_config, act.dtype, Y, X, key_dim, seq_minor,
+                                                    num_head * key_dim))
       out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln,
                                            jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim), bias_w,
                                            *([None, row0] if tslab is not None else [] if keep is None
@@ -1232,7 +1233,8 @@ class MSARowAttentionWithPairBias(hk.Module):
         keep = [jnp.where(live[:, None] & live[None, :], 1, -1).astype(pair_act.dtype).reshape(-1)]
       # ...and written as the attention kernel reads it, where that saves the kernel's pass over it
       stride = packed and fused_ops.attention_bias_stride(self.global_config, pair_act.dtype, n, msa_act.shape[0],
-                                                           c.get('key_dim', msa_act.shape[-1]) // c.num_head)
+                                                           c.get('key_dim', msa_act.shape[-1]) // c.num_head,
+                                                           width=c.get('key_dim', msa_act.shape[-1]))
       nonbatched_bias = feat_2d(pair_act.reshape(-1, cz), *ln, None, weights, *keep,
                                 **({'bias_rows': (n, stride)} if stride else {}))[1].reshape(-1, n, stride or n)
     else:
