@@ -4,6 +4,12 @@ import contextlib
 import haiku as hk
 import jax.numpy as jnp
 
+try:
+  from colabfold_kernels.layered import outside as _outside
+except ImportError:
+  def _outside(fn, *arrays):
+    return fn(*arrays)
+
 __all__ = ['big_neg', 'logit_clip', 'mask_to_bias', 'half_dtype', 'half_creator',
            'half_getter', 'half_context', 'wide_einsum', 'to_half_like']
 
@@ -53,7 +59,8 @@ def half_getter(next_getter, value, context):
   """Casts float32 params down to whichever half dtype was requested."""
   if context.original_dtype in _HALF_DTYPES:
     assert value.dtype == jnp.float32
-    value = value.astype(context.original_dtype)
+    # (a stack's whole parameter read in a layer: cast once, outside the layers' loop)
+    value = _outside(lambda v: v.astype(context.original_dtype), value)
   return next_getter(value)
 
 

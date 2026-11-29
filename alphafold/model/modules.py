@@ -26,6 +26,7 @@ from alphafold.model import layer_stack
 from alphafold.model import lddt
 from alphafold.model import mapping
 from colabfold_kernels import fused_ops
+from colabfold_kernels import layered
 from alphafold.model import prng
 from alphafold.model import quat_affine
 from alphafold.model import utils
@@ -805,12 +806,13 @@ class Attention(hk.Module):
                                 init=hk.initializers.Constant(0.0)))
       gate_bias = hk.get_parameter('gating_b', shape=(num_head, value_dim), dtype=act.dtype,
                                    init=hk.initializers.Constant(1.0))
+    slot_w = w
     w = jnp.stack(w, axis=1)
     # one position attended (a single-sequence MSA's columns): the softmax over one key is 1, so the output is v, gated;
     # only the v and gate slots are projected and no attention kernel runs
     single = (X if column else Y) == 1 and key_dim == value_dim
     if single:
-      w, bias_w, fp8 = w[:, 2:], None, False
+      w, slot_w, bias_w, fp8 = w[:, 2:], slot_w[2:], None, False
     p8 = None
     # the A100's triangle attention (CckTriAttnIn, LocalFold's kernel): the projection writes the bias as CckAttention
     # reads it, f16 in the log2 domain and already transposed for columns
@@ -848,12 +850,15 @@ class Attention(hk.Module):
       if 1 in f8_slots and key_dim & (key_dim - 1) == 0:
         # q and k rotated by one Hadamard per head: the logits are as before, the outliers e4m3 rounds spread out
         rot = jnp.einsum('asht,tu->ashu', w[:, :2].astype(jnp.float32), _hadamard(key_dim)).astype(w.dtype)
-        w = jnp.concatenate([rot, w[:, 2:]], axis=1)
+        w, slot_w = jnp.concatenate([rot, w[:, 2:]], axis=1), None
       stride = (bias_w is not None and not f8 and not single and not (column and tslab is None)
                 and fused_ops.attention_bias_stride(self.global_config, act.dtype, Y, X, key_dim, seq_minor,
                                                     num_head * key_dim))
-      out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln,
-                                           jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim), bias_w,
+      # the slots' weights [slots, a, heads * key_dim]; in a layer stack stacked once for every layer, where the
+      # kernel reads its layer's (colabfold_kernels.layered)
+      packed_w = (jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim) if slot_w is None else
+                  layered.map(lambda *ws: jnp.stack(ws).reshape(-1, a, num_head * key_dim), *slot_w))
+      out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln, packed_w, bias_w,
                                            *([None, row0] if tslab is not None else [] if keep is None
                                              else [_region_keep(mask) if self.trim else keep]),
                                            f8_slots=f8_slots, f8_scales=f8_scales,
@@ -900,7 +905,8 @@ class Attention(hk.Module):
                                  dtype=act.dtype, init=o_init)
     o_bias = hk.get_parameter('output_b', shape=(self.output_dim,), dtype=act.dtype,
                               init=hk.initializers.Constant(0.0))
-    out, o_weights = out.reshape(X * Y, -1), o_weights.reshape(-1, self.output_dim)
+    out = out.reshape(X * Y, -1)
+    o_weights = layered.map(lambda t: t.reshape(-1, self.output_dim), o_weights)
     if next_ln is not None:
       # (out, LN(out)) with the next module's LayerNorm emitted from the same rows; (out, None) where no kernel does
       proj_ln = fused_ops.output_projection_ln(self.global_config, act.dtype, num_head * value_dim, self.output_dim)
