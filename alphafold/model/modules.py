@@ -830,6 +830,12 @@ class Attention(hk.Module):
         and fused_ops.output_projection(self.global_config, act.dtype, num_head * value_dim, self.output_dim) is not None):
       tslab = fused_ops.transposed_columns(self.global_config, act.dtype, X)
     row0 = jnp.zeros((1,), jnp.int32)
+    # and the projection in colabfold_kernels' seq_minor layout [X, G, H, Y, D] - a head's keys contiguous along the
+    # attended axis - where the kernels package says the attention reads it faster (rows, or columns transposed)
+    seq_minor = (query_ln is not None and bias_w is not None and gate_bias is not None and keep is None and not single
+                 and not cuda_proj and not fp8_on and X == Y and key_dim == value_dim and (tslab is not None or not column)
+                 and self.ln_projection_kernel(act) is not None and self.packed_kernel(act) is not None
+                 and fused_ops.seq_minor_layout(self.global_config, act.dtype, Y))
     if query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
     elif cuda_proj:
@@ -847,7 +853,8 @@ class Attention(hk.Module):
                                            *([None, row0] if tslab is not None else [] if keep is None
                                              else [_region_keep(mask) if self.trim else keep]),
                                            f8_slots=f8_slots, f8_scales=f8_scales,
-                                           **({} if tslab is None else {'slab': tslab}))
+                                           **({} if tslab is None else {'slab': tslab}),
+                                           **({'seq_minor': (Y, num_head)} if seq_minor else {}))
       p, b = out[:2]
       p8 = out[2].reshape(X, Y, 2, num_head, key_dim) if f8 else None
       if bias_w is not None:
@@ -861,7 +868,7 @@ class Attention(hk.Module):
         out = out * jax.nn.sigmoid(p[:, 1].astype(jnp.float32) + gate_bias.astype(jnp.float32))
       out = out.astype(act.dtype).reshape(X, Y, num_head, value_dim)
     else:
-      p = p.reshape(X, Y, -1, num_head, key_dim)
+      p = p.reshape(X, -1, num_head, Y, key_dim) if seq_minor else p.reshape(X, Y, -1, num_head, key_dim)
       if kmask is not None:
         pass  # made outside the layer scan (_msa_kmasks): (bool, the attended axis last; key_lead)
       elif isinstance(mask, tuple) or mask.dtype == jnp.bool_:
@@ -878,7 +885,8 @@ class Attention(hk.Module):
                                   trim=self.trim or self.global_config.get('trim_padding', False))
       else:
         out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
-                                      sm_scale=key_dim**(-0.5), column=column and tslab is None)
+                                      sm_scale=key_dim**(-0.5), column=column and tslab is None,
+                                      **({'seq_minor': True} if seq_minor else {}))
     o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
     o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
                                  dtype=act.dtype, init=o_init)
