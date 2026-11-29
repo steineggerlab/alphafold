@@ -681,8 +681,18 @@ class Transition(hk.Module):
       t2 = _linear_params('transition2', num_intermediate, nc, act.dtype,
                           utils.final_init(self.global_config))
       if normed_act is not None and residual is act:
-        from colabfold_kernels import cuda_ops
-        return cuda_ops.msa_transition(act.reshape(-1, nc), *ln, *t1, *t2, y=normed_act, eps=1e-5).reshape(act.shape)
+        split = fused_ops.split_transition(self.global_config, act.dtype, nc, num_intermediate,
+                                           act.shape[0] * act.shape[1])
+        if split is None:
+          from colabfold_kernels import cuda_ops
+          return cuda_ops.msa_transition(act.reshape(-1, nc), *ln, *t1, *t2, y=normed_act, eps=1e-5).reshape(act.shape)
+        # the first projection a GEMM on the normed rows, the rest one kernel (colabfold_kernels' split_transition)
+        x, y, keep = act.reshape(-1, nc), normed_act.reshape(-1, nc), mask.reshape(-1)
+        if next_ln is None:
+          return split[0](x, y, *t1, *t2, keep, eps=1e-5).reshape(act.shape)
+        s_ln, o_ln, dt = next_ln
+        out, y = split[1](x, y, *t1, *t2, s_ln, o_ln, keep, eps=1e-5, ln_dtype=dt)
+        return out.reshape(act.shape), y.reshape(act.shape)
       if next_ln is not None:
         # (out, LN(out)) with the next module's LayerNorm emitted from the same rows (EvoformerIteration's row chain)
         s_ln, o_ln, dt = next_ln
@@ -2483,7 +2493,8 @@ class EvoformerIteration(hk.Module):
     trans_mod = Transition(c.msa_transition, gc, name='msa_transition')
     # without dropout each MSA module's output projection emits the next one's LayerNorm from its rows in registers:
     # the column attention's (f16, for its plain projection GEMM into the f16 attention) and, where the transition is
-    # CckMsaTransition's, the transition's (bf16) - each a LayerNorm pass of the MSA saved a block
+    # CckMsaTransition's (bf16) or colabfold_kernels' split_transition's (f16), the transition's - each a LayerNorm
+    # pass of the MSA saved a block
     cm = int(msa_act.shape[-1])
     no_drop = gc.deterministic or not (gc.eval_dropout or is_training)
     chain = (not self.is_extra_msa and no_drop and cm == 256 and gc.get('use_pallas', False)
@@ -2496,6 +2507,9 @@ class EvoformerIteration(hk.Module):
                                             msa_act.shape[0] * msa_act.shape[1], (msa_act.dtype,))
           and cuda_ops.available('msa_transition', cuda_ops.MSA_TRANSITION)):
         trans_ln = (*trans_mod(msa_act), jnp.bfloat16)
+      elif fused_ops.split_transition(gc, msa_act.dtype, cm, int(cm * c.msa_transition.num_intermediate_factor),
+                                      msa_act.shape[0] * msa_act.shape[1]) is not None:
+        trans_ln = (*trans_mod(msa_act), jnp.float16)
 
     row_mod = MSARowAttentionWithPairBias(
         c.msa_row_attention_with_pair_bias, gc, name='msa_row_attention_with_pair_bias')
@@ -2504,7 +2518,7 @@ class EvoformerIteration(hk.Module):
     row_normed = activations.get('msa_row_normed')
     next_row_ln = None
     if row_normed is not None:
-      assert chain and trans_ln is None
+      assert chain
       with layer_stack.next_layer():
         next_row_ln = (*row_mod(msa_act, None, None), row_normed.dtype)
 
