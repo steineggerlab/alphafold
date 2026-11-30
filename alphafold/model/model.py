@@ -159,6 +159,9 @@ class RunModel:
       return None
     key = tuple(id(v) for v in leaves)
     if self._half_cache is None or self._half_cache[0] != key:
+      # (the previous set's copy, and its float32 arrays, let go before this one is made: ColabFold swaps one runner's
+      # parameters model by model, and held through the cast the two copies were ~0.5 GB at once)
+      self._half_cache = None
       # (one compiled function for the whole tree, kept for the next set of parameters: 0.3 s on an A100 the first time.
       # An eager cast compiles once a shape, and a round trip through NumPy brings every array to the host and back -
       # 1.2-2.5 s either way)
