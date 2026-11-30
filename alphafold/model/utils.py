@@ -27,6 +27,7 @@ import numpy as np
 
 
 from alphafold.model.half_precision import *  # noqa: F401,F403  (utils.<helper>)
+from alphafold.model.half_precision import _outside
 
 
 def bfloat16_creator(next_creator, shape, dtype, init, context):
@@ -40,7 +41,8 @@ def bfloat16_getter(next_getter, value, context):
   """Casts float32 to bfloat16 when bfloat16 was originally requested."""
   if context.original_dtype == jnp.bfloat16:
     assert value.dtype == jnp.float32
-    value = value.astype(jnp.bfloat16)
+    # (a stack's whole parameter read in a layer: cast once, outside the layers' loop)
+    value = _outside(lambda v: v.astype(jnp.bfloat16), value)
   return next_getter(value)
 
 

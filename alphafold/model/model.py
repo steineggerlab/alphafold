@@ -19,6 +19,7 @@ from typing import Any, Mapping, Optional, Union
 from absl import logging
 from alphafold.common import confidence
 from alphafold.model import features
+from alphafold.model import half_precision
 from alphafold.model import modules
 from alphafold.model import modules_multimer
 from alphafold.model import msa_sampling
@@ -72,6 +73,23 @@ def _fetch_small(tree):
   return treedef.unflatten(out)
 
 
+def _msas_deep(feat):
+  """Whether the model's graph has a question the features answer: some MSA (the clusters' or the extra one) has more
+  rows than the outer product mean's few-row form takes, and every such MSA has a live row past that many - so the
+  conditional each block asks of the mask (modules.OPM_ROWS_LIVE) is known to say "all rows" throughout."""
+  few, asked = modules.OPM_REASSOCIATE_ROWS, False
+  for name in ('msa_mask', 'extra_msa_mask'):
+    if name not in feat:
+      continue
+    mask = np.asarray(feat[name])                      # [..., rows, residues]
+    if mask.shape[-2] <= few:
+      continue
+    asked = True
+    if not (mask[..., few:, :] > 0).any(axis=(-2, -1)).all():
+      return False
+  return asked
+
+
 class RunModel:
   """Container for JAX model."""
 
@@ -105,8 +123,57 @@ class RunModel:
 
     jit_kwargs = jit_kwargs or {}
     apply = hk.transform(_forward_fn).apply
-    self.apply = jax.jit(lambda params, key, batch: _pack_small(_cast_result(apply(params, key, batch))), **jit_kwargs)
+    # The trunk reads its float32 parameters in a half dtype (half_precision.half_getter): cast inside the compiled
+    # function that is every weight converted again each recycle, a cost that does not shrink with the protein. The
+    # half copies are made once per set of parameters instead (_half_params) and handed in beside them.
+    gc = self.config.model.global_config
+    self._half_dtype = half_precision.half_dtype(gc) if gc.get('bfloat16', False) else None
+    self._half_cache = None
+    self._half_cast = None
+
+    def forward(params, half, key, batch):
+      with half_precision.precast(params, half):
+        return _pack_small(_cast_result(apply(params, key, batch)))
+
+    def rows_live(params, half, key, batch):
+      token = modules.OPM_ROWS_LIVE.set(True)
+      try:
+        return forward(params, half, key, batch)
+      finally:
+        modules.OPM_ROWS_LIVE.reset(token)
+
+    forward_jit = jax.jit(forward, **jit_kwargs)
+    self.apply = lambda params, key, batch: forward_jit(params, self._half_params(params), key, batch)
+    # the same model traced for MSAs known deep (_msas_deep): no conditional on their live rows in each block
+    rows_live_jit = None if self.multimer_mode else jax.jit(rows_live, **jit_kwargs)
+    self._apply_rows_live = None if rows_live_jit is None else (
+        lambda params, key, batch: rows_live_jit(params, self._half_params(params), key, batch))
     self.init = jax.jit(hk.transform(_forward_fn).init, **jit_kwargs)
+
+  def _half_params(self, params):
+    """params' float32 leaves in the trunk's half dtype (None: no half trunk), made once per set of arrays."""
+    if self._half_dtype is None or not params:
+      return None
+    leaves = [v for group in params.values() for v in group.values()]
+    if any(isinstance(v, jax.core.Tracer) for v in leaves):
+      return None
+    key = tuple(id(v) for v in leaves)
+    if self._half_cache is None or self._half_cache[0] != key:
+      # (the previous set's copy, and its float32 arrays, let go before this one is made: ColabFold swaps one runner's
+      # parameters model by model, and held through the cast the two copies were ~0.5 GB at once)
+      self._half_cache = None
+      # (one compiled function for the whole tree, kept for the next set of parameters: 0.3 s on an A100 the first time.
+      # An eager cast compiles once a shape, and a round trip through NumPy brings every array to the host and back -
+      # 1.2-2.5 s either way)
+      if self._half_cast is None:
+        dtype = self._half_dtype
+        self._half_cast = jax.jit(lambda tree: {module: {name: v.astype(dtype) for name, v in group.items()}
+                                                for module, group in tree.items()})
+      half = self._half_cast({module: {name: v for name, v in group.items() if v.dtype == np.float32}
+                              for module, group in params.items()})
+      # (leaves holds the arrays the ids belong to)
+      self._half_cache = (key, half, leaves)
+    return self._half_cache[1]
 
   def init_params(self, feat: features.FeatureDict, random_seed: int = 0):
     """Initializes the model parameters.
@@ -216,32 +283,43 @@ class RunModel:
     else:
       prev["prev_pos"] = zeros([L,37,3])
     
+    apply = self._apply_rows_live if self._apply_rows_live is not None and _msas_deep(feat) else self.apply
     # Make sure state and feature are converted on GPU
     feat = jax.device_put(feat)
     prev = jax.device_put(prev)
 
-    def run(key, feat, prev):
-      result = self.apply(self.params, key, {**feat, "prev": prev})
-      prev = result.pop("prev")
-      return _fetch_small(result), prev
-
-
     # initialize random key
     key = jax.random.PRNGKey(random_seed)
     
+    def dispatch(r, key, prev):
+      # grab subset of features
+      key, sub_key = jax.random.split(key)
+      if raw is not None:
+        sub_feat = {**feat, **self._sampler(raw, sub_key)}
+      elif self.multimer_mode:
+        sub_feat = feat
+      else:
+        sub_feat = _slice_recycle(feat, r * num_ensemble, num_ensemble)
+      result = apply(self.params, sub_key, {**sub_feat, "prev": prev})
+      return key, result, result.pop("prev")
+
+    # with no early stop to wait for, the next recycle is queued before this one's small outputs are fetched, so the
+    # GPU never idles on the host's fetch and dispatch between recycles (2 ms a recycle at 68 residues on an A100)
+    pipeline = (self.config.model.recycle_early_stop_tolerance <= 0
+                and self.config.model.stop_at_score >= 100)
+    pending = None
+
     # iterate through recycles
     for r in range(num_iters):      
-        # grab subset of features
-        key, sub_key = jax.random.split(key)
-        if raw is not None:
-          sub_feat = {**feat, **self._sampler(raw, sub_key)}
-        elif self.multimer_mode:
-          sub_feat = feat
-        else:
-          sub_feat = _slice_recycle(feat, r * num_ensemble, num_ensemble)
-
         # run
-        result, prev = run(sub_key, sub_feat, prev)
+        if pending is None:
+          key, result, prev = dispatch(r, key, prev)
+        else:
+          result, prev = pending
+        if pipeline and r + 1 < num_iters:
+          key, next_result, next_prev = dispatch(r + 1, key, prev)
+          pending = (next_result, next_prev)
+        result = _fetch_small(result)
         
         if return_representations:
 
