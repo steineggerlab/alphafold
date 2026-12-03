@@ -16,6 +16,7 @@
 
 import collections
 import contextlib
+import contextvars
 import functools
 import inspect
 from typing import Any, Callable, Optional, Tuple, Union
@@ -25,6 +26,31 @@ import jax
 import jax.numpy as jnp
 
 from colabfold_kernels import layered as _layered
+
+# Set inside a layer (next_layer): the parameters read are the next layer's (the last layer's own at the last).
+_NEXT_LAYER = contextvars.ContextVar('next_layer', default=False)
+
+
+@contextlib.contextmanager
+def next_layer():
+  """Inside a stack's layer: parameters read here are the next layer's, for a module emitting its LayerNorm."""
+  token = _NEXT_LAYER.set(True)
+  try:
+    yield
+  finally:
+    _NEXT_LAYER.reset(token)
+
+
+@contextlib.contextmanager
+def first_layer(count):
+  """Outside a stack of count layers: parameters read here are its first layer's."""
+  def getter(next_getter, value, context):
+    trailing_dims = len(context.original_shape) + 1
+    assert value.shape[value.ndim - trailing_dims] == count, (value.shape, count)
+    return next_getter(jax.lax.index_in_dim(value, 0, axis=value.ndim - trailing_dims, keepdims=False))
+  with hk.experimental.custom_getter(getter):
+    yield
+
 
 # i: the layer, carried so the fused kernels read a layer's weights from the stacked parameters
 LayerStackCarry = collections.namedtuple('LayerStackCarry', ['x', 'rng', 'i'])
@@ -140,11 +166,13 @@ class _LayerStack(hk.Module):
                 f'{value.shape[value.ndim - trailing_dims]} for a LayerStack of '
                 f'size {count}.')
 
+            nxt = _NEXT_LAYER.get()
+            index = jnp.minimum(scanned.i + 1, count - 1) if nxt else scanned.i
             sliced_value = jax.lax.dynamic_index_in_dim(
-                value, scanned.i, axis=value.ndim - trailing_dims, keepdims=False)
+                value, index, axis=value.ndim - trailing_dims, keepdims=False)
             if registering and value.ndim == trailing_dims:
               # (a kernel that takes this weight reads the layer's block of `value` itself: colabfold_kernels.layered)
-              _layered.register(sliced_value, value)
+              _layered.register(sliced_value, value, next_layer=nxt)
             return next_getter(sliced_value)
 
           with hk.experimental.custom_getter(getter):

@@ -646,18 +646,22 @@ class Transition(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, act, mask, is_training=True, residual=None):
+  def __call__(self, act, mask=None, is_training=True, residual=None, normed_act=None, next_ln=None):
     """Builds Transition module.
 
     Arguments:
       act: A tensor of queries of size [batch_size, N_res, N_channel].
-      mask: A tensor denoting the mask of size [batch_size, N_res].
+      mask: A tensor denoting the mask of size [batch_size, N_res]. None: the input LayerNorm's (scale, offset), for
+        a module before this one to emit (EvoformerIteration).
       is_training: Whether the module is in training mode.
+      normed_act: LayerNorm(act) already made (by the MSA column attention's output projection).
 
     Returns:
       A float32 tensor of size [batch_size, N_res, N_channel].
     """
     _, _, nc = act.shape
+    if mask is None:
+      return _layer_norm_params('input_layer_norm', nc)
 
     num_intermediate = int(nc * self.config.num_intermediate_factor)
     mask = jnp.expand_dims(mask, axis=-1)
@@ -669,6 +673,23 @@ class Transition(hk.Module):
       t1 = _linear_params('transition1', nc, num_intermediate, act.dtype, 'relu')
       t2 = _linear_params('transition2', num_intermediate, nc, act.dtype,
                           utils.final_init(self.global_config))
+      if normed_act is not None and residual is act:
+        split = fused_ops.split_transition(self.global_config, act.dtype, nc, num_intermediate,
+                                           act.shape[0] * act.shape[1])
+        # the first projection a GEMM on the normed rows, the rest one kernel (colabfold_kernels' split_transition)
+        x, y, keep = act.reshape(-1, nc), normed_act.reshape(-1, nc), mask.reshape(-1)
+        if next_ln is None:
+          return split[0](x, y, *t1, *t2, keep, eps=1e-5).reshape(act.shape)
+        s_ln, o_ln, dt = next_ln
+        out, y = split[1](x, y, *t1, *t2, s_ln, o_ln, keep, eps=1e-5, ln_dtype=dt)
+        return out.reshape(act.shape), y.reshape(act.shape)
+      if next_ln is not None:
+        # (out, LN(out)) with the next module's LayerNorm emitted from the same rows (EvoformerIteration's row chain)
+        s_ln, o_ln, dt = next_ln
+        emit = fused_ops.transition_ln(self.global_config, act.dtype, nc, num_intermediate, act.shape[0] * act.shape[1])
+        assert emit is not None and residual is act
+        out, y = emit(act.reshape(-1, nc), *ln, *t1, *t2, s_ln, o_ln, mask.reshape(-1), eps=1e-5, ln_dtype=dt)
+        return out.reshape(act.shape), y.reshape(act.shape)
       # the fused kernel skips row blocks the mask leaves out: the padding of the MSA's depth or the pair's length
       if residual is act:
         return fused(act, *ln, *t1, *t2, mask.reshape(-1), add_input=True)
@@ -750,7 +771,7 @@ class Attention(hk.Module):
                                    self.config.num_head * key_dim)
 
   def packed(self, act, mask, nonbatched_bias=None, column=False, query_ln=None, bias_w=None, residual=None, fp8=False,
-             keep=None, kmask=None):
+             keep=None, next_ln=None, kmask=None):
     """Self-attention over the rows of act [X, Y, a], or its columns when column.
 
     One GEMM projects q/k/v/gate, which the kernel reads in place: no transposes.
@@ -818,14 +839,23 @@ class Attention(hk.Module):
                               init=hk.initializers.Constant(0.0))
     out = out.reshape(X * Y, -1)
     o_weights = layered.map(lambda t: t.reshape(-1, self.output_dim), o_weights)
+    if next_ln is not None:
+      # (out, LN(out)) with the next module's LayerNorm emitted from the same rows; (out, None) where no kernel does
+      proj_ln = fused_ops.output_projection_ln(self.global_config, act.dtype, num_head * value_dim, self.output_dim)
+      if proj_ln is not None and residual is not None:
+        s_ln, o_ln, dt = next_ln
+        m_out, y = proj_ln(out, o_weights, o_bias, residual.reshape(X * Y, -1), s_ln, o_ln,
+                           *([] if keep is None else [keep]), eps=1e-5, ln_dtype=dt)
+        return m_out.reshape(X, Y, self.output_dim), y.reshape(X, Y, self.output_dim)
+    wrap = (lambda r: (r, None)) if next_ln is not None else (lambda r: r)
     proj = fused_ops.output_projection(self.global_config, act.dtype, num_head * value_dim, self.output_dim)
     if proj is not None:
       res = [] if residual is None else [residual.reshape(X * Y, -1)]
       if keep is not None:
         res = (res or [None]) + [keep]
-      return proj(out, o_weights, o_bias, *res).reshape(X, Y, self.output_dim)
+      return wrap(proj(out, o_weights, o_bias, *res).reshape(X, Y, self.output_dim))
     out = (jnp.dot(out, o_weights) + o_bias).reshape(X, Y, self.output_dim)
-    return out if residual is None else residual + out
+    return wrap(out if residual is None else residual + out)
 
   def __call__(self, q_data, m_data, bias, nonbatched_bias=None):
     """Builds Attention module.
@@ -1074,9 +1104,13 @@ class MSARowAttentionWithPairBias(hk.Module):
                pair_act,
                is_training=False,
                residual=None,
+               next_ln=None,
                kmask=None,
-               keep=None):
+               keep=None,
+               normed_act=None):
     """Builds MSARowAttentionWithPairBias module.
+
+    msa_mask None: the query LayerNorm's (scale, offset), for the block before to emit; normed_act: it, already made.
 
     Arguments:
       msa_act: [N_seq, N_res, c_m] MSA representation.
@@ -1088,6 +1122,8 @@ class MSARowAttentionWithPairBias(hk.Module):
       Update to msa_act, shape [N_seq, N_res, c_m].
     """
     c = self.config
+    if msa_mask is None:
+      return _layer_norm_params('query_norm', msa_act.shape[-1])
 
     assert len(msa_act.shape) == 3
     assert len(msa_mask.shape) == 2
@@ -1100,7 +1136,9 @@ class MSARowAttentionWithPairBias(hk.Module):
         c, self.global_config, msa_act.shape[-1], trim=True)
     packed = attn_mod.packed_kernel(msa_act) is not None
     query_ln = None
-    if packed and attn_mod.ln_projection_kernel(msa_act) is not None:
+    if normed_act is not None:
+      assert packed  # (the row chain: the projection is a plain GEMM of the LayerNorm made before)
+    elif packed and attn_mod.ln_projection_kernel(msa_act) is not None:
       # the query LayerNorm runs inside the kernel that projects q/k/v/gate
       query_ln = _layer_norm_params('query_norm', msa_act.shape[-1])
     else:
@@ -1138,8 +1176,9 @@ class MSARowAttentionWithPairBias(hk.Module):
       nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
 
     if packed:
-      return attn_mod.packed(msa_act, msa_mask, nonbatched_bias, query_ln=query_ln, residual=residual,
-                             keep=msa_mask.reshape(-1), kmask=kmask)
+      return attn_mod.packed(msa_act if normed_act is None else normed_act, msa_mask, nonbatched_bias,
+                             query_ln=query_ln, residual=residual, keep=msa_mask.reshape(-1), next_ln=next_ln,
+                             kmask=kmask)
     if attention_fused(self.global_config, c, msa_act):
       # Pallas flash attention doesn't materialize the [N,N] matrix
       # memory-saving subbatch chunking is unneeded
@@ -1170,11 +1209,16 @@ class MSAColumnAttention(hk.Module):
 
   def __call__(self,
                msa_act,
-               msa_mask,
+               msa_mask=None,
                is_training=False,
                residual=None,
+               normed_act=None,
+               next_ln=None,
                kmask=None):
     """Builds MSAColumnAttention module.
+
+    msa_mask None: the query LayerNorm's (scale, offset), for the row attention to emit; normed_act: it, already made;
+    next_ln (scale, offset, dtype): the transition's, emitted with the output (then a pair).
 
     Arguments:
       msa_act: [N_seq, N_res, c_m] MSA representation.
@@ -1185,12 +1229,18 @@ class MSAColumnAttention(hk.Module):
       Update to msa_act, shape [N_seq, N_res, c_m]
     """
     c = self.config
+    if msa_mask is None:
+      return _layer_norm_params('query_norm', msa_act.shape[-1])
 
     assert len(msa_act.shape) == 3
     assert len(msa_mask.shape) == 2
     assert c.orientation == 'per_column'
 
     attn_mod = Attention(c, self.global_config, msa_act.shape[-1], trim=True)
+    if normed_act is not None:
+      # the LayerNorm the row attention's output projection emitted: the projection is a plain GEMM of it
+      return attn_mod.packed(normed_act, msa_mask, column=True, residual=residual, keep=msa_mask.reshape(-1), kmask=kmask,
+                             next_ln=next_ln)
     # The packed kernel attends down the columns in place, so it needs no transposed copies.
     packed = attn_mod.packed_kernel(msa_act) is not None
     if not packed:
@@ -1203,7 +1253,8 @@ class MSAColumnAttention(hk.Module):
     if packed and attn_mod.ln_projection_kernel(msa_act) is not None:
       # the query LayerNorm runs inside the kernel that projects q/k/v/gate
       ln = _layer_norm_params('query_norm', msa_act.shape[-1])
-      return attn_mod.packed(msa_act, msa_mask, column=True, query_ln=ln, residual=residual, keep=msa_mask.reshape(-1), kmask=kmask)
+      return attn_mod.packed(msa_act, msa_mask, column=True, query_ln=ln, residual=residual, keep=msa_mask.reshape(-1), kmask=kmask,
+                             next_ln=next_ln)
 
     msa_act = common_modules.LayerNorm(
         axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
@@ -2269,6 +2320,29 @@ def pseudo_beta_fn(aatype, all_atom_positions, all_atom_masks):
     return pseudo_beta
 
 
+def _with_row_norm(self, activations, num_block, is_training):
+  """activations with 'msa_row_normed', the first block's row attention LayerNorm, where the blocks chain it (else as
+  given): each block's MSA transition then emits the next block's (fused_transition_ln)."""
+  c, gc = self.config, self.global_config
+  msa_act = activations['msa']
+  cm, rows = int(msa_act.shape[-1]), msa_act.shape[0] * msa_act.shape[1]
+  no_drop = gc.deterministic or not (gc.eval_dropout or is_training)
+  if not (not self.is_extra_msa and no_drop and cm == 256 and gc.get('use_pallas', False)
+          and msa_act.dtype == jnp.bfloat16
+          and fused_ops.output_projection_ln(gc, msa_act.dtype, cm, cm) is not None
+          and fused_ops.transition_ln(gc, msa_act.dtype, cm, int(cm * c.msa_transition.num_intermediate_factor),
+                                      rows) is not None):
+    return activations
+  from colabfold_kernels import tri_mul
+  row_mod = MSARowAttentionWithPairBias(
+      c.msa_row_attention_with_pair_bias, gc, name='msa_row_attention_with_pair_bias')
+  with layer_stack.first_layer(num_block):
+    scale, offset = row_mod(msa_act, None, None)
+  dtype = jnp.float16 if fused_ops.half_attention(gc) else msa_act.dtype
+  normed = tri_mul.pallas_layer_norm(msa_act.reshape(-1, cm), scale, offset, out_dtype=dtype)
+  return {**activations, 'msa_row_normed': normed.reshape(msa_act.shape)}
+
+
 class EvoformerIteration(hk.Module):
   """Single iteration (block) of Evoformer stack.
 
@@ -2282,8 +2356,11 @@ class EvoformerIteration(hk.Module):
     self.global_config = global_config
     self.is_extra_msa = is_extra_msa
 
-  def __call__(self, activations, masks, is_training=True, safe_key=None):
+  def __call__(self, activations, masks, is_training=True, safe_key=None, row_norm_blocks=None):
     """Builds EvoformerIteration module.
+
+    row_norm_blocks (the stack's block count), masks None: not a block; the stack's input with its row chain's first
+    LayerNorm where the blocks chain it (_with_row_norm).
 
     Arguments:
       activations: Dictionary containing activations:
@@ -2301,6 +2378,8 @@ class EvoformerIteration(hk.Module):
     c = self.config
     gc = self.global_config
 
+    if row_norm_blocks is not None:
+      return _with_row_norm(self, activations, row_norm_blocks, is_training)
     msa_act, pair_act = activations['msa'], activations['pair']
 
     if safe_key is None:
@@ -2333,39 +2412,72 @@ class EvoformerIteration(hk.Module):
           safe_key=next(sub_keys),
           output_act=pair_act)
 
-    msa_act = dropout_wrapper_fn(
-        MSARowAttentionWithPairBias(
-            c.msa_row_attention_with_pair_bias, gc,
-            name='msa_row_attention_with_pair_bias'),
-        msa_act,
-        msa_mask,
-        safe_key=next(sub_keys),
-        pair_act=pair_act,
-        **({'kmask': msa_kmask[0]} if msa_kmask[0] is not None else {}),
-        **({'keep': masks['msa_keep']} if 'msa_keep' in masks else {}))
-    if gc.get('use_pallas', False):
-      # the pair's next writers update it in place (aliased kernels): ordered after the row attention's read of it,
-      # XLA needs no copy of the pair to keep that read's input
-      pair_act, msa_act = jax.lax.optimization_barrier((pair_act, msa_act))
-
     if not self.is_extra_msa:
       attn_mod = MSAColumnAttention(
           c.msa_column_attention, gc, name='msa_column_attention')
     else:
       attn_mod = MSAColumnGlobalAttention(
           c.msa_column_attention, gc, name='msa_column_global_attention')
+    trans_mod = Transition(c.msa_transition, gc, name='msa_transition')
+    # without dropout each MSA module's output projection emits the next one's LayerNorm (the column attention's, and
+    # the transition's where it is split_transition): a LayerNorm pass of the MSA saved each
+    cm = int(msa_act.shape[-1])
+    no_drop = gc.deterministic or not (gc.eval_dropout or is_training)
+    chain = (not self.is_extra_msa and no_drop and cm == 256 and gc.get('use_pallas', False)
+             and fused_ops.output_projection_ln(gc, msa_act.dtype, cm, cm) is not None)
+    col_ln = (*attn_mod(msa_act), jnp.float16 if fused_ops.half_attention(gc) else msa_act.dtype) if chain else None
+    trans_ln = None
+    if (chain and msa_act.dtype == jnp.bfloat16
+        and fused_ops.split_transition(gc, msa_act.dtype, cm, int(cm * c.msa_transition.num_intermediate_factor),
+                                       msa_act.shape[0] * msa_act.shape[1]) is not None):
+      trans_ln = (*trans_mod(msa_act), jnp.float16)
+
+    row_mod = MSARowAttentionWithPairBias(
+        c.msa_row_attention_with_pair_bias, gc, name='msa_row_attention_with_pair_bias')
+    # the row chain (_with_row_norm): the row attention reads the LayerNorm the block before emitted, and this block's
+    # transition emits the next block's
+    row_normed = activations.get('msa_row_normed')
+    next_row_ln = None
+    if row_normed is not None:
+      assert chain
+      with layer_stack.next_layer():
+        next_row_ln = (*row_mod(msa_act, None, None), row_normed.dtype)
+
+    msa_act = dropout_wrapper_fn(
+        row_mod,
+        msa_act,
+        msa_mask,
+        safe_key=next(sub_keys),
+        pair_act=pair_act,
+        **({} if row_normed is None else {'normed_act': row_normed}),
+        **({'next_ln': col_ln} if col_ln is not None else {}),
+        **({'kmask': msa_kmask[0]} if msa_kmask[0] is not None else {}),
+        **({'keep': masks['msa_keep']} if 'msa_keep' in masks else {}))
+    msa_act, col_normed = msa_act if col_ln is not None else (msa_act, None)
+    if gc.get('use_pallas', False):
+      # the pair's next writers update it in place (aliased kernels): ordered after the row attention's read of it,
+      # XLA needs no copy of the pair to keep that read's input
+      pair_act, msa_act, col_normed = jax.lax.optimization_barrier((pair_act, msa_act, col_normed))
+
     msa_act = dropout_wrapper_fn(
         attn_mod,
         msa_act,
         msa_mask,
         safe_key=next(sub_keys),
+        **({} if not chain else {'normed_act': col_normed, 'next_ln': trans_ln} if trans_ln is not None
+           else {'normed_act': col_normed}),
         **({'kmask': msa_kmask[1]} if msa_kmask[1] is not None and not self.is_extra_msa else {}))
+    msa_act, trans_normed = msa_act if trans_ln is not None else (msa_act, None)
 
     msa_act = dropout_wrapper_fn(
-        Transition(c.msa_transition, gc, name='msa_transition'),
+        trans_mod,
         msa_act,
         msa_mask,
-        safe_key=next(sub_keys))
+        safe_key=next(sub_keys),
+        **({} if trans_normed is None else {'normed_act': trans_normed}),
+        **({} if next_row_ln is None else {'next_ln': next_row_ln}))
+    if next_row_ln is not None:
+      msa_act, row_normed = msa_act
 
     if not c.outer_product_mean.first:
       pair_act = dropout_wrapper_fn(
@@ -2407,7 +2519,7 @@ class EvoformerIteration(hk.Module):
         pair_mask,
         safe_key=next(sub_keys))
 
-    return {'msa': msa_act, 'pair': pair_act}
+    return {'msa': msa_act, 'pair': pair_act, **({} if row_normed is None else {'msa_row_normed': row_normed})}
 
 
 class EmbeddingsAndEvoformer(hk.Module):
@@ -2643,6 +2755,8 @@ class EmbeddingsAndEvoformer(hk.Module):
 
       evoformer_stack = layer_stack.layer_stack(c.evoformer_num_block)(
           evoformer_fn)
+      evoformer_input = evoformer_iteration(evoformer_input, None, is_training=is_training,
+                                            row_norm_blocks=c.evoformer_num_block)
       evoformer_output, safe_key = evoformer_stack(
           (evoformer_input, safe_key))
 
