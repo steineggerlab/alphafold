@@ -771,7 +771,7 @@ class Attention(hk.Module):
                                    self.config.num_head * key_dim)
 
   def packed(self, act, mask, nonbatched_bias=None, column=False, query_ln=None, bias_w=None, residual=None, fp8=False,
-             keep=None, next_ln=None, kmask=None):
+             keep=None, next_ln=None, kmask=None, bias_ready=False):
     """Self-attention over the rows of act [X, Y, a], or its columns when column.
 
     One GEMM projects q/k/v/gate, which the kernel reads in place: no transposes.
@@ -781,6 +781,7 @@ class Attention(hk.Module):
     residual [X, Y, output_dim] is added to the output. fp8 lets k and v go e4m3 where global_config.fp8 asks.
     keep [X * Y]: the projections skip row blocks it leaves out; the q/k/v projection does not even write those outside
     what the trimmed attention reads.
+    bias_ready: nonbatched_bias comes as the attention kernel reads it (fused_ops.attention_bias_stride).
     """
     X, Y, a = act.shape
     num_head = self.config.num_head
@@ -807,15 +808,20 @@ class Attention(hk.Module):
         # q and k rotated by one Hadamard per head: the logits are as before, the outliers e4m3 rounds spread out
         rot = jnp.einsum('asht,tu->ashu', w[:, :2].astype(jnp.float32), _hadamard(key_dim)).astype(w.dtype)
         w, slot_w = jnp.concatenate([rot, w[:, 2:]], axis=1), None
+      stride = (bias_w is not None and not f8 and not column
+                and fused_ops.attention_bias_stride(self.global_config, act.dtype, Y))
       # the slots' weights [slots, a, heads * key_dim]; in a layer stack the kernel reads its layer's (layered)
       packed_w = (jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim) if slot_w is None else
                   layered.map(lambda *ws: jnp.stack(ws).reshape(-1, a, num_head * key_dim), *slot_w))
       out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln, packed_w, bias_w,
                                            *([] if keep is None else [_region_keep(mask) if self.trim else keep]),
-                                           f8_slots=f8_slots, f8_scales=f8_scales)
+                                           f8_slots=f8_slots, f8_scales=f8_scales,
+                                           **({'bias_rows': (Y, stride)} if stride else {}))
       p, b = out[:2]
       p8 = out[2].reshape(X, Y, 2, num_head, key_dim) if f8 else None
-      if bias_w is not None:
+      if stride:  # the bias as the attention kernel reads it: no pass over it there
+        nonbatched_bias, bias_ready = b.reshape(-1, X, stride), True
+      elif bias_w is not None:
         nonbatched_bias = b.reshape(-1, X, Y)
         if column:
           nonbatched_bias = jnp.swapaxes(nonbatched_bias, 1, 2)
@@ -831,7 +837,8 @@ class Attention(hk.Module):
     if nonbatched_bias is None and fused_ops._legacy_cc(self.global_config) is not None:
       nonbatched_bias = jnp.zeros((num_head, s, s), act.dtype)
     out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
-                                  sm_scale=key_dim**(-0.5), column=column)
+                                  sm_scale=key_dim**(-0.5), column=column,
+                                  **({'bias_ready': True} if bias_ready else {}))
     o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
     o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
                                  dtype=act.dtype, init=o_init)
@@ -1165,7 +1172,10 @@ class MSARowAttentionWithPairBias(hk.Module):
       else:
         live = _inside(jnp.any(msa_mask > 0, axis=0))
         keep = [jnp.where(live[:, None] & live[None, :], 1, -1).astype(pair_act.dtype).reshape(-1)]
-      nonbatched_bias = feat_2d(pair_act.reshape(-1, cz), *ln, None, weights, *keep)[1].reshape(-1, n, n)
+      # ...and written as the attention kernel reads it, where that saves the kernel's pass over it
+      stride = packed and fused_ops.attention_bias_stride(self.global_config, pair_act.dtype, n)
+      nonbatched_bias = feat_2d(pair_act.reshape(-1, cz), *ln, None, weights, *keep,
+                                **({'bias_rows': (n, stride)} if stride else {}))[1].reshape(-1, n, stride or n)
     else:
       pair_act = common_modules.LayerNorm(
           axis=[-1],
@@ -1178,7 +1188,7 @@ class MSARowAttentionWithPairBias(hk.Module):
     if packed:
       return attn_mod.packed(msa_act if normed_act is None else normed_act, msa_mask, nonbatched_bias,
                              query_ln=query_ln, residual=residual, keep=msa_mask.reshape(-1), next_ln=next_ln,
-                             kmask=kmask)
+                             kmask=kmask, bias_ready=bool(feat_2d is not None and stride))
     if attention_fused(self.global_config, c, msa_act):
       # Pallas flash attention doesn't materialize the [N,N] matrix
       # memory-saving subbatch chunking is unneeded
