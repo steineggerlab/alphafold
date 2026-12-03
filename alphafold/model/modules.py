@@ -797,8 +797,20 @@ class Attention(hk.Module):
                                    init=hk.initializers.Constant(1.0))
     slot_w = w
     w = jnp.stack(w, axis=1)
+    # one position attended (a single-sequence MSA's columns): the softmax over one key is 1, so the output is gated v
+    single = (X if column else Y) == 1 and key_dim == value_dim
+    if single:
+      w, slot_w, bias_w, fp8 = w[:, 2:], slot_w[2:], None, False
     p8 = None
-    if query_ln is None:
+    # few rows of it: the value projection and its gate in one kernel (colabfold_kernels' small.ln_linear)
+    gated = (single and query_ln is None and gate_bias is not None and slot_w is not None
+             and fused_ops.gated_values(self.global_config, act.dtype, X * Y, a, num_head * value_dim))
+    if gated:
+      flat = lambda t: layered.map(lambda u: u.reshape(u.shape[:-2] + (-1,)), t)
+      p = None
+      out = gated(act.reshape(-1, a), None, None, flat(slot_w[0]), None, flat(slot_w[1]), flat(gate_bias),
+                  out_dtype=act.dtype).reshape(X, Y, num_head, value_dim)
+    elif query_ln is None:
       p = jnp.dot(act.reshape(-1, a), w.reshape(a, -1))
     else:
       # the projection writes the slots the attention kernel reads in e4m3, with their scales
@@ -808,7 +820,7 @@ class Attention(hk.Module):
         # q and k rotated by one Hadamard per head: the logits are as before, the outliers e4m3 rounds spread out
         rot = jnp.einsum('asht,tu->ashu', w[:, :2].astype(jnp.float32), _hadamard(key_dim)).astype(w.dtype)
         w, slot_w = jnp.concatenate([rot, w[:, 2:]], axis=1), None
-      stride = (bias_w is not None and not f8 and not column
+      stride = (bias_w is not None and not f8 and not single and not column
                 and fused_ops.attention_bias_stride(self.global_config, act.dtype, Y))
       # the slots' weights [slots, a, heads * key_dim]; in a layer stack the kernel reads its layer's (layered)
       packed_w = (jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim) if slot_w is None else
@@ -825,20 +837,29 @@ class Attention(hk.Module):
         nonbatched_bias = b.reshape(-1, X, Y)
         if column:
           nonbatched_bias = jnp.swapaxes(nonbatched_bias, 1, 2)
-    p = p.reshape(X, Y, -1, num_head, key_dim)
-    if kmask is not None:
-      pass  # made outside the layer scan (_msa_kmasks): (bool, the attended axis last; key_lead)
-    elif isinstance(mask, tuple) or mask.dtype == jnp.bool_:
-      kmask = mask  # ready: the attended axis last, with key_lead (_pair_kmasks)
+    if gated:
+      pass
+    elif single:
+      p = p.reshape(X * Y, -1, num_head, value_dim)
+      out = p[:, 0].astype(jnp.float32)
+      if gate_bias is not None:
+        out = out * jax.nn.sigmoid(p[:, 1].astype(jnp.float32) + gate_bias.astype(jnp.float32))
+      out = out.astype(act.dtype).reshape(X, Y, num_head, value_dim)
     else:
-      kmask = utils.mask_to_bias(mask.T if column else mask, act.dtype) > -1e3
-    s = (kmask[0] if isinstance(kmask, tuple) else kmask).shape[1]
-    # no bias: the Pallas kernels skip it, the sm_70/75 kernels read zeros
-    if nonbatched_bias is None and fused_ops._legacy_cc(self.global_config) is not None:
-      nonbatched_bias = jnp.zeros((num_head, s, s), act.dtype)
-    out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
-                                  sm_scale=key_dim**(-0.5), column=column,
-                                  **({'bias_ready': True} if bias_ready else {}))
+      p = p.reshape(X, Y, -1, num_head, key_dim)
+      if kmask is not None:
+        pass  # made outside the layer scan (_msa_kmasks): (bool, the attended axis last; key_lead)
+      elif isinstance(mask, tuple) or mask.dtype == jnp.bool_:
+        kmask = mask  # ready: the attended axis last, with key_lead (_pair_kmasks)
+      else:
+        kmask = utils.mask_to_bias(mask.T if column else mask, act.dtype) > -1e3
+      s = (kmask[0] if isinstance(kmask, tuple) else kmask).shape[1]
+      # no bias: the Pallas kernels skip it, the sm_70/75 kernels read zeros
+      if nonbatched_bias is None and fused_ops._legacy_cc(self.global_config) is not None:
+        nonbatched_bias = jnp.zeros((num_head, s, s), act.dtype)
+      out = self.packed_kernel(act)(p, nonbatched_bias, kmask, gate_bias, *([] if p8 is None else [p8]),
+                                    sm_scale=key_dim**(-0.5), column=column,
+                                    **({'bias_ready': True} if bias_ready else {}))
     o_init = hk.initializers.Constant(0.0) if self.global_config.zero_init else glorot_uniform()
     o_weights = hk.get_parameter('output_w', shape=(num_head, value_dim, self.output_dim),
                                  dtype=act.dtype, init=o_init)
