@@ -1905,7 +1905,8 @@ class TriangleMultiplication(hk.Module):
     c = self.config
     gc = self.global_config
 
-    ln_gdp = fused_ops.ln_gated_dual_proj(gc, left_act.dtype, left_act.shape[-1], c.num_intermediate_channel)
+    ln_gdp = fused_ops.ln_gated_dual_proj(gc, left_act.dtype, left_act.shape[-1], c.num_intermediate_channel,
+                                          tanh_gate=True)
     if ln_gdp is not None:
       return self._ln_fused_triangle_multiplication(ln_gdp, left_act, left_mask, residual)
 
@@ -2034,9 +2035,11 @@ class TriangleMultiplication(hk.Module):
     ln = _layer_norm_params('center_norm', ci)
     out_p = _linear_params('output_projection', ci, cz, act.dtype, utils.final_init(gc))
     gate_p = _linear_params('gating_linear', cz, cz, act.dtype, utils.final_init(gc), bias_init=1.)
-    epilogue = fused_ops.trimul_epilogue_ln(gc, act.dtype)
-    # keep: the padded length's rows skip the epilogue
-    out = epilogue(tri.reshape(ci, -1), act.reshape(-1, cz), *in_ln, *ln, *out_p, *gate_p, mask.reshape(-1),
+    epilogue = fused_ops.trimul_epilogue_ln(gc, act.dtype, tanh_gate=True)
+    # keep only for bucketed lengths: a few padded rows skip no block and the branch costs every one; their operands
+    # are masked, so they come out as stock AlphaFold computes them
+    keep = mask.reshape(-1) if live_con is not None or gc.get('length_buckets', False) else None
+    out = epilogue(tri.reshape(ci, -1), act.reshape(-1, cz), *in_ln, *ln, *out_p, *gate_p, keep,
                    add_input=residual is act).reshape(n0, n1, cz)
     return out if residual is None or residual is act else residual + out
 
