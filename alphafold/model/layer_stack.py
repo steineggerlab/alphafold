@@ -24,7 +24,10 @@ import haiku as hk
 import jax
 import jax.numpy as jnp
 
-LayerStackCarry = collections.namedtuple('LayerStackCarry', ['x', 'rng'])
+from colabfold_kernels import layered as _layered
+
+# i: the layer, carried so the fused kernels read a layer's weights from the stacked parameters
+LayerStackCarry = collections.namedtuple('LayerStackCarry', ['x', 'rng', 'i'])
 LayerStackScanned = collections.namedtuple('LayerStackScanned',
                                            ['i', 'args_ys'])
 
@@ -128,28 +131,34 @@ class _LayerStack(hk.Module):
       def layer(carry: LayerStackCarry, scanned: LayerStackScanned):
         rng = carry.rng
 
-        def getter(next_getter, value, context):
-          # Getter slices the full param at the current loop index.
-          trailing_dims = len(context.original_shape) + 1
-          assert value.shape[value.ndim - trailing_dims] == count, (
-              f'Attempting to use a parameter stack of size '
-              f'{value.shape[value.ndim - trailing_dims]} for a LayerStack of '
-              f'size {count}.')
+        def run(registering):
+          def getter(next_getter, value, context):
+            # Getter slices the full param at the current loop index.
+            trailing_dims = len(context.original_shape) + 1
+            assert value.shape[value.ndim - trailing_dims] == count, (
+                f'Attempting to use a parameter stack of size '
+                f'{value.shape[value.ndim - trailing_dims]} for a LayerStack of '
+                f'size {count}.')
 
-          sliced_value = jax.lax.dynamic_index_in_dim(
-              value, scanned.i, axis=value.ndim - trailing_dims, keepdims=False)
-          return next_getter(sliced_value)
+            sliced_value = jax.lax.dynamic_index_in_dim(
+                value, scanned.i, axis=value.ndim - trailing_dims, keepdims=False)
+            if registering and value.ndim == trailing_dims:
+              # (a kernel that takes this weight reads the layer's block of `value` itself: colabfold_kernels.layered)
+              _layered.register(sliced_value, value)
+            return next_getter(sliced_value)
 
-        with hk.experimental.custom_getter(getter):
-          if rng is None:
-            out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
-          else:
-            rng, rng_ = jax.random.split(rng)
+          with hk.experimental.custom_getter(getter):
+            if rng is None:
+              return self._call_wrapped(carry.x, *scanned.args_ys), None
+            rng_next, rng_ = jax.random.split(rng)
             with hk.with_rng(rng_):
-              out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
-        return LayerStackCarry(x=out_x, rng=rng), z
+              return self._call_wrapped(carry.x, *scanned.args_ys), rng_next
 
-      carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key())
+        with _layered.stack(jnp.reshape(carry.i, (1,))) as registering:
+          (out_x, z), rng = run(registering)
+        return LayerStackCarry(x=out_x, rng=rng, i=carry.i + 1), z
+
+      carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key(), i=jnp.zeros((), jnp.int32))
       scanned = LayerStackScanned(i=jnp.arange(count, dtype=jnp.int32),
                                   args_ys=args_ys)
 

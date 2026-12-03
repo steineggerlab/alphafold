@@ -25,6 +25,7 @@ from alphafold.model import layer_stack
 from alphafold.model import lddt
 from alphafold.model import mapping
 from colabfold_kernels import fused_ops
+from colabfold_kernels import layered
 from alphafold.model import prng
 from alphafold.model import quat_affine
 from alphafold.model import utils
@@ -772,6 +773,7 @@ class Attention(hk.Module):
                                 init=hk.initializers.Constant(0.0)))
       gate_bias = hk.get_parameter('gating_b', shape=(num_head, value_dim), dtype=act.dtype,
                                    init=hk.initializers.Constant(1.0))
+    slot_w = w
     w = jnp.stack(w, axis=1)
     p8 = None
     if query_ln is None:
@@ -783,9 +785,11 @@ class Attention(hk.Module):
       if 1 in f8_slots and key_dim & (key_dim - 1) == 0:
         # q and k rotated by one Hadamard per head: the logits are as before, the outliers e4m3 rounds spread out
         rot = jnp.einsum('asht,tu->ashu', w[:, :2].astype(jnp.float32), _hadamard(key_dim)).astype(w.dtype)
-        w = jnp.concatenate([rot, w[:, 2:]], axis=1)
-      out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln,
-                                           jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim), bias_w,
+        w, slot_w = jnp.concatenate([rot, w[:, 2:]], axis=1), None
+      # the slots' weights [slots, a, heads * key_dim]; in a layer stack the kernel reads its layer's (layered)
+      packed_w = (jnp.moveaxis(w, 1, 0).reshape(-1, a, num_head * key_dim) if slot_w is None else
+                  layered.map(lambda *ws: jnp.stack(ws).reshape(-1, a, num_head * key_dim), *slot_w))
+      out = self.ln_projection_kernel(act)(act.reshape(-1, a), *query_ln, packed_w, bias_w,
                                            *([] if keep is None else [_region_keep(mask) if self.trim else keep]),
                                            f8_slots=f8_slots, f8_scales=f8_scales)
       p, b = out[:2]
@@ -812,7 +816,8 @@ class Attention(hk.Module):
                                  dtype=act.dtype, init=o_init)
     o_bias = hk.get_parameter('output_b', shape=(self.output_dim,), dtype=act.dtype,
                               init=hk.initializers.Constant(0.0))
-    out, o_weights = out.reshape(X * Y, -1), o_weights.reshape(-1, self.output_dim)
+    out = out.reshape(X * Y, -1)
+    o_weights = layered.map(lambda t: t.reshape(-1, self.output_dim), o_weights)
     proj = fused_ops.output_projection(self.global_config, act.dtype, num_head * value_dim, self.output_dim)
     if proj is not None:
       res = [] if residual is None else [residual.reshape(X * Y, -1)]

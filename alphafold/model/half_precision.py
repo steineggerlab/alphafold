@@ -5,6 +5,8 @@ import contextvars
 import haiku as hk
 import jax.numpy as jnp
 
+from colabfold_kernels.layered import outside as _outside
+
 __all__ = ['big_neg', 'logit_clip', 'mask_to_bias', 'half_dtype', 'half_creator',
            'half_getter', 'half_context', 'wide_einsum', 'to_half_like']
 
@@ -79,7 +81,8 @@ def half_getter(next_getter, value, context):
     if hit is not None and hit[0] is value and hit[1].dtype == context.original_dtype:
       value = hit[1]
     else:
-      value = value.astype(context.original_dtype)
+      # (a stack's whole parameter read in a layer: cast once, outside the layers' loop)
+      value = _outside(lambda v: v.astype(context.original_dtype), value)
   return next_getter(value)
 
 
