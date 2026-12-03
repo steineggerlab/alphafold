@@ -246,7 +246,8 @@ class AlphaFold_noE(hk.Module):
               'prev_pos':           jnp.zeros([L,37,3])}
     else:
       for k,v in prev.items():
-        if v.dtype == jnp.float16:
+        # prev_pair feeds only prev_pair_norm, whose fused LayerNorm reads f16: no f32 round trip
+        if v.dtype == jnp.float16 and not (k == 'prev_pair' and self.global_config.get('use_pallas', False)):
           prev[k] = v.astype(jnp.float32)
 
     
@@ -503,7 +504,8 @@ class AlphaFold(hk.Module):
               'prev_pos':           jnp.zeros([L,37,3])}
     else:
       for k,v in prev.items():
-        if v.dtype == jnp.float16:
+        # prev_pair feeds only prev_pair_norm, whose fused LayerNorm reads f16: no f32 round trip
+        if v.dtype == jnp.float16 and not (k == 'prev_pair' and self.global_config.get('use_pallas', False)):
           prev[k] = v.astype(jnp.float32)
 
 

@@ -19,6 +19,7 @@ from typing import Any, Mapping, Optional, Union
 from absl import logging
 from alphafold.common import confidence
 from alphafold.model import features
+from alphafold.model import half_precision
 from alphafold.model import modules
 from alphafold.model import modules_multimer
 from alphafold.model import msa_sampling
@@ -105,8 +106,41 @@ class RunModel:
 
     jit_kwargs = jit_kwargs or {}
     apply = hk.transform(_forward_fn).apply
-    self.apply = jax.jit(lambda params, key, batch: _pack_small(_cast_result(apply(params, key, batch))), **jit_kwargs)
+    # half copies of the float32 parameters made once per parameter set (_half_params), not cast in every recycle
+    gc = self.config.model.global_config
+    self._half_dtype = half_precision.half_dtype(gc) if gc.get('bfloat16', False) else None
+    self._half_cache = None
+    self._half_cast = None
+
+    def forward(params, half, key, batch):
+      with half_precision.precast(params, half):
+        return _pack_small(_cast_result(apply(params, key, batch)))
+
+    forward_jit = jax.jit(forward, **jit_kwargs)
+    self.apply = lambda params, key, batch: forward_jit(params, self._half_params(params), key, batch)
     self.init = jax.jit(hk.transform(_forward_fn).init, **jit_kwargs)
+
+  def _half_params(self, params):
+    """params' float32 leaves in the trunk's half dtype (None: no half trunk), made once per set of arrays."""
+    if self._half_dtype is None or not params:
+      return None
+    leaves = [v for group in params.values() for v in group.values()]
+    if any(isinstance(v, jax.core.Tracer) for v in leaves):
+      return None
+    key = tuple(id(v) for v in leaves)
+    if self._half_cache is None or self._half_cache[0] != key:
+      # (release the previous set's copy first: ColabFold swaps parameters model by model)
+      self._half_cache = None
+      # (one jitted cast of the whole tree, kept: eager casts compile per shape, a NumPy round trip is slower)
+      if self._half_cast is None:
+        dtype = self._half_dtype
+        self._half_cast = jax.jit(lambda tree: {module: {name: v.astype(dtype) for name, v in group.items()}
+                                                for module, group in tree.items()})
+      half = self._half_cast({module: {name: v for name, v in group.items() if v.dtype == np.float32}
+                              for module, group in params.items()})
+      # (leaves holds the arrays the ids belong to)
+      self._half_cache = (key, half, leaves)
+    return self._half_cache[1]
 
   def init_params(self, feat: features.FeatureDict, random_seed: int = 0):
     """Initializes the model parameters.
