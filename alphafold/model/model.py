@@ -272,8 +272,10 @@ class RunModel:
       return key, result, result.pop("prev")
 
     # no early stop: queue the next recycle before fetching this one's outputs, so the GPU does not idle between them
+    # (not on ROCm, where it is 6-12% slower: R9700 r261)
+    from colabfold_kernels.device import is_rocm
     pipeline = (self.config.model.recycle_early_stop_tolerance <= 0
-                and self.config.model.stop_at_score >= 100)
+                and self.config.model.stop_at_score >= 100 and not is_rocm())
     pending = None
 
     # iterate through recycles
