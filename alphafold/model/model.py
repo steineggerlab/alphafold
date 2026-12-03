@@ -116,8 +116,9 @@ class RunModel:
       with half_precision.precast(params, half):
         return _pack_small(_cast_result(apply(params, key, batch)))
 
-    forward_jit = jax.jit(forward, **jit_kwargs)
-    self.apply = lambda params, key, batch: forward_jit(params, self._half_params(params), key, batch)
+    # apply(params, half, key, batch), half = _half_params(params): jitted, so a caller can lower it (ColabFold's
+    # compile cache)
+    self.apply = jax.jit(forward, **jit_kwargs)
     self.init = jax.jit(hk.transform(_forward_fn).init, **jit_kwargs)
 
   def _half_params(self, params):
@@ -195,7 +196,7 @@ class RunModel:
     self.init_params(feat)
     logging.debug('Running eval_shape with shape(feat) = %s',
                  tree.map_structure(lambda x: x.shape, feat))
-    shape = jax.eval_shape(self.apply, self.params, jax.random.PRNGKey(0), feat)
+    shape = jax.eval_shape(self.apply, self.params, self._half_params(self.params), jax.random.PRNGKey(0), feat)
     logging.info('Output shape was %s', shape)
     return shape
 
@@ -250,12 +251,13 @@ class RunModel:
     else:
       prev["prev_pos"] = zeros([L,37,3])
     
+    half = self._half_params(self.params)
     # Make sure state and feature are converted on GPU
     feat = jax.device_put(feat)
     prev = jax.device_put(prev)
 
     def run(key, feat, prev):
-      result = self.apply(self.params, key, {**feat, "prev": prev})
+      result = self.apply(self.params, half, key, {**feat, "prev": prev})
       prev = result.pop("prev")
       return _fetch_small(result), prev
 
